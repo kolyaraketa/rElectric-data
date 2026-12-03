@@ -3,7 +3,7 @@ name: Prepare Kyiv Oblast data
 on:
   pull_request:
   schedule:
-    - cron: '2-57/5 * * * *'
+    - cron: '3-58/5 * * * *'
   workflow_dispatch:
     inputs:
       publish:
