@@ -1,0 +1,202 @@
+import { classify, DISTRICTS } from './emergency.js';
+import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
+import { isoMillis } from './time.js';
+
+export const REGION = 'kyiv-region';
+export const FRESH_MS = 2 * 60 * 60_000;
+const REFRESH_MS = 45 * 60_000;
+const HEARTBEAT_MS = 60 * 60_000;
+const SKEW_MS = 5 * 60_000;
+const CHECKPOINT_EVERY = 96;
+export const EVENT_LIMIT = 128;
+export const ANCHOR_LIMIT = 64;
+const VERSION = 1;
+const iso = ms => new Date(ms).toISOString();
+const emptyDistricts = Object.fromEntries(DISTRICTS.map(district => [district, 'unknown']));
+export const oid = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+export const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+export const streamIdValid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+const districtsHash = districts => hash(JSON.stringify(DISTRICTS.map(district => districts[district])));
+export const eventDigest = (previous, event) => hash(JSON.stringify([previous, event]));
+const initialDigest = streamId => hash(streamId);
+
+export function emptyState(streamId = '00000000-0000-0000-0000-000000000000') {
+  return { version: VERSION, streamId, generation: 0, publishedAt: null,
+    cursor: null, logicalAt: null, sourceAt: null, observedAt: null, order: null, notice: null, anchors: [],
+    schedule: null, scheduleVerification: null, confirmed: { ...emptyDistricts }, emergency: null,
+    lastId: 0, firstPreviousDigest: initialDigest(streamId), lastDigest: initialDigest(streamId), events: [], payloads: {} };
+}
+
+function append(state, event, payload) {
+  if (payload) {
+    const bytes = JSON.stringify(payload) + '\n';
+    event.payload = hash(bytes);
+    state.payloads[event.payload] = bytes;
+  }
+  const body = { id: ++state.lastId, ...event };
+  const chain = eventDigest(state.lastDigest, body);
+  state.lastDigest = chain;
+  state.events.push({ ...body, digest: chain });
+  if (state.events.length > EVENT_LIMIT) {
+    const retired = state.events.shift();
+    state.firstPreviousDigest = retired.digest;
+    if (retired.payload && !state.events.some(item => item.payload === retired.payload)) delete state.payloads[retired.payload];
+  }
+}
+
+function decisionAt(notice, at) {
+  if (!notice?.text) {
+    return { districts: emptyDistricts, until: null, evidence: notice?.evidence ?? 'missing' };
+  }
+  const end = notice.observed + FRESH_MS;
+  if (at >= end) return { districts: emptyDistricts, until: null, evidence: 'expired' };
+  const decision = classify(notice.text, at, notice.anchor);
+  const known = Object.values(decision.districts).some(status => status !== 'unknown');
+  const evidence = known ? 'available' : decision.ended && decision.until == null ? 'expired' : 'ambiguous';
+  return { ...decision, scopedUntil: decision.until,
+    until: evidence === 'expired' ? null : Math.min(end, decision.until ?? Infinity), evidence };
+}
+
+function publishEvidence(state, at) {
+  const decision = decisionAt(state.notice, at);
+  const previous = state.emergency;
+  const hash = districtsHash(decision.districts);
+  const priorUntil = isoMillis(previous?.validUntil);
+  const until = decision.until;
+  const deadlineChanged = until !== priorUntil && (until == null || priorUntil == null || at >= priorUntil
+    || until < priorUntil || until - priorUntil >= REFRESH_MS);
+  if (previous?.hash === hash && previous.evidence === decision.evidence && !deadlineChanged
+    && districtsHash(previous.confirmed) === districtsHash(state.confirmed)) return false;
+  state.emergency = { hash, districts: decision.districts, confirmed: { ...state.confirmed }, evidence: decision.evidence,
+    validUntil: until == null ? null : iso(until), source: state.notice?.source ?? null };
+  return true;
+}
+
+function acceptSchedule(state, row, order, observed) {
+  const schedule = order && normalizeSchedule(row.json.fact);
+  if (!schedule) return false;
+  state.order = order;
+  const { revision, blob, json } = row;
+  const verified = { revision, blob, observedAt: iso(observed) };
+  if (state.schedule?.hash === schedule.hash) {
+    if (observed - isoMillis(state.scheduleVerification.observedAt) < REFRESH_MS) return false;
+    state.scheduleVerification = verified;
+    return true;
+  }
+  const previous = state.schedule;
+  const groups = GROUPS.filter(group => previous?.groups[group].hash !== schedule.groups[group].hash);
+  const withdrawals = groups.flatMap(group => schedule.dates.flatMap((date, i) => {
+    const prior = previous?.dates.indexOf(date) ?? -1;
+    return prior !== -1 && previous.groups[group].intervals[prior] != null && schedule.groups[group].intervals[i] == null
+      ? [[group, date]] : [];
+  }));
+  const contentHash = digest(json.meta.contentHash) ? json.meta.contentHash : null;
+  state.schedule = { ...schedule, source: { ...verified, updateKyiv: order.updated, contentHash } };
+  state.scheduleVerification = verified;
+  append(state, { type: 'schedule', revision, at: iso(state.logicalAt), hash: schedule.hash, groups,
+    ...(withdrawals.length ? { withdrawals } : {}) }, state.schedule);
+  return true;
+}
+
+function observe(state, row, at) {
+  const { json, revision, blob } = row;
+  const body = json?.regionId === REGION && json.meta?.schemaVersion === '1.0.0';
+  const checked = isoMillis(json?.lastUpdateStatus?.at);
+  const observed = isoMillis(json?.lastUpdated);
+  const status = json?.lastUpdateStatus;
+  if (body && checked != null && state.sourceAt != null && checked < state.sourceAt) return false;
+  const validClock = body && checked != null && checked <= at + SKEW_MS;
+  const parsed = validClock && status.status === 'parsed' && status.ok === true && status.code === 200
+    && observed != null && Math.abs(checked - observed) <= SKEW_MS && observed <= at && at - observed < FRESH_MS;
+  if (parsed && state.observedAt != null && observed < state.observedAt) return false;
+  if (validClock) state.sourceAt = checked;
+  if (parsed) state.observedAt = observed;
+
+  const text = typeof json?.attention?.text === 'string' && json.attention.text.trim() ? json.attention.text : null;
+  const attentionHash = parsed && text != null && hash(text) === json.meta.attentionHash ? json.meta.attentionHash : null;
+  const source = { revision, blob, observedAt: parsed ? iso(observed) : null, attentionHash };
+  const stored = state.anchors.find(item => item.hash === attentionHash);
+  const anchor = stored?.at ?? observed;
+  const evidence = !body ? (blob == null ? 'missing' : 'invalid') : !parsed ? 'failed' : text ? 'invalid' : 'missing';
+  state.notice = { observed, anchor, text: attentionHash ? text : null, evidence, source };
+  const changed = acceptSchedule(state, row, parsed ? scheduleOrder(json.fact, at, state.order) : null, observed);
+
+  if (!attentionHash) return changed;
+  const decision = decisionAt(state.notice, at);
+  const known = DISTRICTS.filter(district => decision.districts[district] !== 'unknown');
+  const changes = [];
+  for (const district of known) {
+    const from = state.confirmed[district];
+    const to = decision.districts[district];
+    if (from !== to && (from !== 'unknown' || to !== 'normal')) changes.push([district, from, to]);
+    state.confirmed[district] = to;
+  }
+  const timeScoped = decision.ended || decision.scopedUntil != null;
+  if (timeScoped) {
+    const restricted = known.filter(district => ['active', 'partial'].includes(decision.districts[district]));
+    state.anchors = [...state.anchors.filter(item => item !== stored),
+      { hash: attentionHash, at: anchor, restricted: [...new Set([...(stored?.restricted ?? []), ...restricted])] }]
+      .slice(-ANCHOR_LIMIT);
+  }
+  const cancelled = changes.filter(([, , to]) => to === 'normal').map(([district]) => district);
+  if (cancelled.length) {
+    state.anchors = state.anchors.filter(({ restricted }) => !restricted.some(district => cancelled.includes(district))
+      || !restricted.every(district => state.confirmed[district] === 'normal'));
+  }
+  if (changes.length) {
+    append(state, { type: 'emergency', revision, at: iso(at), hash: districtsHash(state.confirmed), changes },
+      { districts: { ...state.confirmed }, source });
+  }
+  return changed || changes.length > 0 || timeScoped && !stored;
+}
+
+export function advance(previous, observations, now, timerHorizon = now) {
+  if (!Number.isFinite(now) || !Number.isFinite(timerHorizon) || timerHorizon > now) throw new Error('Invalid evaluation clock');
+  const state = structuredClone(previous);
+  let changed = false;
+  let count = 0;
+  const seen = new Set([previous.cursor]);
+
+  for (const row of observations) {
+    if (seen.has(row.revision)) continue;
+    const at = isoMillis(row.at);
+    if (!oid(row.revision) || (row.blob != null && !oid(row.blob)) || at == null || at > now) {
+      throw new Error('Invalid upstream revision or clock');
+    }
+    seen.add(row.revision);
+    state.logicalAt = Math.max(state.logicalAt ?? at, at);
+    changed = observe(state, row, state.logicalAt) || changed;
+    state.cursor = row.revision;
+    count++;
+  }
+  if (!state.cursor) return { changed: false, state: previous };
+  const at = Math.max(state.logicalAt, timerHorizon, isoMillis(previous.publishedAt) ?? 0);
+  changed = publishEvidence(state, at) || changed;
+  changed ||= count >= CHECKPOINT_EVERY || previous.cursor == null || at - isoMillis(previous.publishedAt) >= HEARTBEAT_MS;
+  if (!changed) return { changed, state: previous };
+  state.generation++;
+  state.publishedAt = iso(at);
+  return { changed, state };
+}
+
+export function render(state) {
+  const header = { version: VERSION, region: REGION, streamId: state.streamId,
+    generation: state.generation, publishedAt: state.publishedAt };
+  const snapshot = { ...header, timezone: 'Europe/Kyiv', lastEventId: state.lastId, eventDigest: state.lastDigest,
+    schedule: state.schedule, scheduleVerification: state.scheduleVerification, emergency: state.emergency };
+  const files = {
+    'checkpoint.json': state,
+    'v1/snapshot.json': snapshot,
+    'v1/emergency.json': { ...header, ...state.emergency },
+    'v1/events.json': { ...header, firstId: state.events[0]?.id ?? null, lastId: state.lastId,
+      firstPreviousDigest: state.firstPreviousDigest, lastDigest: state.lastDigest, events: state.events },
+  };
+  const { hash: scheduleHash, dates, any, source, groups } = state.schedule ?? {};
+  for (const group of GROUPS) {
+    files[`v1/groups/${group}.json`] = { ...header, timezone: 'Europe/Kyiv',
+      group, scheduleHash, dates, any, source, verification: state.scheduleVerification, schedule: groups?.[group] ?? null };
+  }
+  const publicFiles = Object.fromEntries(Object.entries(files).map(([name, body]) => [name, JSON.stringify(body) + '\n']));
+  for (const [key, bytes] of Object.entries(state.payloads).sort()) publicFiles[`v1/payloads/${key}.json`] = bytes;
+  return publicFiles;
+}

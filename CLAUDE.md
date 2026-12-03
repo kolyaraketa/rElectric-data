@@ -1,0 +1,48 @@
+# rElectric Data
+
+This independent Node.js 24 service prepares the twelve GPV schedules and seven emergency classifications for Kyiv Oblast. It uses Node built-ins and Git. [MODELS.md](MODELS.md) defines the candidate v1 contract. The read-only references are upstream PR [#16](https://github.com/uapowerguardkit/outage-data-ua/pull/16), the unmerged emergency proposal [#17](https://github.com/uapowerguardkit/outage-data-ua/pull/17), and rElectric production [8ef4be5](https://github.com/kolyaraketa/rElectric/tree/8ef4be5fbe31964abb4b76aea5222a1d785f3b7e).
+
+## Local commands
+
+```sh
+npm test
+node scripts/parity.js ../rElectric
+npm run replay -- /path/to/outage-data-ua
+node src/prepare.js local /path/to/outage-data-ua a6307a9713492814ac9ad70a6b8cd5b7a5349672 out 2026-12-03T08:03:43Z
+```
+
+Use a new output directory. Replay and parity take local reference checkouts and read pinned Git objects. Replay needs the Kyiv Oblast blobs across the entire range. Use a full clone or a prehydrated partial clone. The fixture preserves the provider's Ukrainian text and its commit, blob, and attention hashes.
+
+## Processing and publication
+
+1. Pin upstream `main` and read changes to `data/kyiv-region.json` in first-parent order. Deepen the shallow fetch to 512 and then 4,096 commits when needed. A fresh stream starts at the pinned head. A missing ancestor or unreadable Git object aborts catch-up. A deleted, malformed, unsupported, or oversized regional document is an unavailable observation and catch-up can continue to later commits.
+2. Validate the parser status, observation clocks, dated schedule containers, and announcement evidence separately. Provider-clock regressions are ignored. Proven first-parent descendants can change accepted content at an equal source clock. The snapshot can retain a confirmed emergency state while current evidence is unavailable. Operational transitions come from source observations. Wall-clock evaluation updates evidence availability without producing notification events.
+3. Persist the upstream cursor, clocks, stream identity, generation, latest 128 events and their immutable payloads in one tree. Publish on accepted-content or evidence changes, a verification refresh, 96 regional revisions since the saved cursor, or an hourly heartbeat. The heartbeat measures the service's progress even when upstream has stopped updating.
+4. Push one root commit to both `prepared-data-v1` and `prepared-data-v1-guard` in one atomic transaction, with exact leases on both refs. A retry rereads both refs and validates the checkpoint, event chain, and full generated tree before proceeding. A lost acknowledgement counts as success only if both refs point to the exact attempted commit. A concurrent writer must recompute from the winning checkpoint. GitHub controls retention of unreachable commits and caches.
+
+The workflow targets minutes 02, 07, …, 57. GitHub can delay or skip scheduled runs. Manual dispatch defaults to read-only preview in its own concurrency group. Publication is gated on the default branch, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+## Operations and recovery
+
+- Keep publication disabled during review. Before release, verify in GitHub that the workflow actor can create both generated refs and perform atomic, force-with-lease updates to both. Use rules scoped to those two refs to block deletion and direct writes by other actors. Keep the normal source-branch rules. Verify the ruleset and minimum token access in a separately authorized hosted run.
+- Detect a stall when `publishedAt` is 90 minutes old or the guard ref disagrees. Inspect the workflow conclusion, branch rules, and upstream cursor ancestry. A current heartbeat with an old schedule verification timestamp or expired emergency evidence indicates an upstream problem. Treat a failed push as ambiguous until both refs are reread.
+- Recover from the latest independently recorded, validated generation. Preserve its stream ID, cursor, event digest, and sequence. A single-ref rollback or deletion fails closed while the other ref anchors the current generation. If both refs are lost, use the saved generation or explicitly authorize a new stream and perform a snapshot-only consumer handoff. Moving both refs together out of band can defeat the publisher's mirror check. The consumer must keep its own durable high-water mark.
+- For a gap beyond 4,096 commits, review a temporarily larger bound and validate local replay from the saved cursor before publishing. For an upstream rewrite, establish a trusted continuation or explicitly reset the stream. Replay only covers changes committed upstream. A repeated undated banner can stay fresh through successful parses, and unfamiliar wording and mixed geographic scopes can yield `unknown`.
+
+## Consumer handoff
+
+Fetch the combined snapshot for the ordinary poll. Resolve both generated refs to the same immutable generation before adopting event-driven behavior. After bootstrap, reuse the stored event high-water and digest for snapshot-only polls. Use the reference consumer's revision-checked scan and claim operations. Persist the durable consumer revision, scan cursor and its coalescing baselines, accepted snapshot, and pending eligibility atomically. Claimants also insert the unique delivery fence in that transaction. Expiration removes eligibility after 15 minutes while retaining the baseline for later transitions. Before a dispatch claim, recheck the latest authenticated snapshot and scan the ring if the event high-water increased. Archive lookups are suitable for historical reconstruction off the latency-sensitive path. Contract validation, decompression, storage, cold isolates, and existing Worker logic all count toward the 10 ms CPU budget. Hosted publication and end-to-end Worker CPU are separate release gates.
+
+## Candidate verification
+
+Node 24.13.1 passed 92 tests. The parity check passed 168 group comparisons across 11 historical fixtures and three edge fixtures, plus six source-ordering comparisons against `8ef4be5fbe31964abb4b76aea5222a1d785f3b7e`. Actionlint 1.7.12 reported zero workflow errors. The full suite includes isolated Git tests for bootstrap refusal, interrupted publication, lost acknowledgement, stale leases, single-ref rollback, and a corrupt generated tree. The consumer concurrency tests cover the paused scan, competing scans and claims, and fence recovery after an ambiguous outcome. The coalescing regressions cover both expiry polling sequences, restart persistence, the exact cutoff, and cancellation after a claimed activation. Earlier checks cover territorial exceptions, the first expired midnight anchor, snapshot-only reads, and recovered schedule ordering clocks.
+
+Two replay passes over the same 3,875 observations through `a6307a9713492814ac9ad70a6b8cd5b7a5349672` produced identical files. The corpus contains 38 distinct announcement hashes, 365 missing hashes, and five reported parse errors. The follow-up replay preserves the previously verified 131 schedule and 13 emergency transitions. Evidence-only changes and first normal baselines no longer consume operational IDs. Independent assertions cover the original December 1 activation, failure, identical recovery, and later affirmative cancellation. The original activation at event 181 survives, while the old 182–183 failure/recovery pair emits no transition.
+
+| Replay payload | Raw bytes | Gzip bytes |
+| --- | ---: | ---: |
+| Combined snapshot | 4,966 | 1,619 |
+| Single GPV group | 1,009–1,100 | — |
+| Emergency status | 822 | 425 |
+| 128 transitions | 52,950 | 19,773 |
+| 128 individually addressed event payloads, combined | 441,364 | — |

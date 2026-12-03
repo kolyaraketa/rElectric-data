@@ -1,0 +1,53 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { advance, emptyState, render } from './state.js';
+import { isoMillis } from './time.js';
+
+function describe(result, head, files) {
+  console.log(JSON.stringify({ head, checkpoint: result.state.cursor, changed: result.changed,
+    streamId: result.state.streamId, generation: result.state.generation, publishedAt: result.state.publishedAt,
+    lastEventId: result.state.lastId, snapshotBytes: Buffer.byteLength(files['v1/snapshot.json']),
+    emergency: result.state.emergency?.districts ?? null }));
+}
+
+const [mode, reference, revision, output, clock] = process.argv.slice(2);
+if (mode === 'local' && reference && revision && output) {
+  const now = clock == null ? Date.now() : isoMillis(clock);
+  if (now == null) throw new Error('Expected a UTC ISO timestamp');
+  const result = advance(emptyState(), rows(reference, history(reference, revision, null)), now);
+  const files = render(result.state);
+  mkdirSync(output);
+  for (const [path, bytes] of Object.entries(files)) {
+    const dest = join(output, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, bytes, { flag: 'wx' });
+  }
+  describe(result, revision, files);
+} else if ((mode === 'preview' || mode === 'publish') && reference == null) {
+  if (mode === 'publish' && (process.env.GITHUB_ACTIONS !== 'true'
+    || process.env.GITHUB_REPOSITORY !== 'kolyaraketa/rElectric-data'
+    || process.env.DATA_PUBLICATION_ENABLED !== 'true')) throw new Error('Publication is disabled');
+  const repo = process.cwd();
+  const { base, state } = readPublication(repo);
+  if (mode === 'publish' && !base && process.env.ALLOW_DATA_BOOTSTRAP !== 'true') {
+    throw new Error('Publication bootstrap requires explicit manual dispatch');
+  }
+  const work = mkdtempSync(join(tmpdir(), 'prepared-upstream-'));
+  try {
+    // Expire silence only through the start of the pinned-head read.
+    const timerHorizon = Date.now();
+    const { head, metadata } = fetchHistory(work, state.cursor);
+    const result = advance(state, rows(work, metadata), Date.now(), timerHorizon);
+    const files = render(result.state);
+    describe(result, head, files);
+    if (mode === 'publish' && result.changed) {
+      console.log('Published ' + publish(repo, base, result.state));
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+} else {
+  throw new Error('Usage: node src/prepare.js preview | publish | local UPSTREAM_GIT SHA NEW_OUTPUT_DIR [UTC_ISO_TIME]');
+}

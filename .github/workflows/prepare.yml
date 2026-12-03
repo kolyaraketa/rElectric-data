@@ -1,0 +1,76 @@
+name: Prepare Kyiv Oblast data
+
+on:
+  pull_request:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish prepared data if repository publication is enabled
+        type: boolean
+        default: false
+      bootstrap:
+        description: Allow first publication when both generated refs are absent
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    concurrency:
+      group: prepare-preview-${{ github.ref }}
+      cancel-in-progress: false
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+      - run: npm test
+        timeout-minutes: 2
+      - name: Build a read-only preview
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 7
+        run: |
+          for attempt in 1 2; do
+            if timeout --kill-after=5s 180s node src/prepare.js preview; then exit 0; fi
+            if [ "$attempt" = 1 ]; then sleep 10; fi
+          done
+          exit 1
+
+  publish:
+    concurrency:
+      group: prepare-kyiv-oblast-v1
+      cancel-in-progress: false
+    if: >-
+      github.repository == 'kolyaraketa/rElectric-data' &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.ENABLE_DATA_PUBLICATION == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+      - run: npm test
+        timeout-minutes: 2
+      - name: Publish a consistent snapshot
+        timeout-minutes: 7
+        env:
+          DATA_PUBLICATION_ENABLED: ${{ vars.ENABLE_DATA_PUBLICATION }}
+          ALLOW_DATA_BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
+        run: |
+          for attempt in 1 2; do
+            if timeout --kill-after=5s 180s node src/prepare.js publish; then exit 0; fi
+            if [ "$attempt" = 1 ]; then sleep 10; fi
+          done
+          exit 1
