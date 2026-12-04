@@ -2,6 +2,8 @@
 
 The candidate's v1 JSON files use compact UTF-8. Each top-level snapshot, group, emergency, and event file carries `version: 1`, `region: "kyiv-region"`, a durable UUID `streamId`, monotonically increasing `generation`, and UTC `publishedAt`. Use the same full Git commit SHA for multi-file reads. The combined snapshot gives a coherent single read. `checkpoint.json` is internal publisher state. This candidate replaces the unpublished review candidate's v1 checkpoint and wire contract.
 
+After a verified upstream history rewrite, the publisher replays regional observations from the saved cursor across the bridge in first-parent order. The shared boundary snapshot is represented once, on the old history. The 4,096-commit recovery limit counts all first-parent commits after the saved cursor across the replay ranges, plus one replacement commit per bridge. When the saved cursor is the initial commit shared by successive histories, replay requires the original first-parent range through the pinned pre-compaction tip. A bridge by itself leaves the cursor at the last processed upstream revision. Replayed observations use their original revisions and clocks, continuing the saved stream, event IDs, digest chain, and schedule comparison inputs.
+
 | Path | Contents |
 | --- | --- |
 | `v1/snapshot.json` | `timezone`, accepted `schedule`, `scheduleVerification`, `emergency`, `lastEventId`, and `eventDigest` |

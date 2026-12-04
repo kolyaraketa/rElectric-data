@@ -13,6 +13,13 @@ export const DATA_REF = 'refs/heads/prepared-data-v1';
 export const GUARD_REF = 'refs/heads/prepared-data-v1-guard';
 export const MAX_HISTORY = 4096;
 const MAX_BLOB = 1024 * 1024;
+const INITIAL_COMMIT = '4d06de4f01065776bbe0d81cdf14aec905b5348c';
+const COMPACT_BRIDGE = {
+  before: 'bd0ab438e9601d51cb2cddcc957518b3c8bc37e3',
+  after: '7e0365797f0f03343b52e4071dc54b0bd6eb4f4e',
+  blob: '5188ebdd58ddd341b52def10de54d46434a0a54b',
+};
+const RECOVERY_PATHS = [SOURCE_PATH, `:(exclude,glob)${SOURCE_PATH}/**`];
 
 function git(repo, args, { input, env, binary = false } = {}) {
   const result = spawnSync('git', ['-C', repo, ...args], {
@@ -27,18 +34,30 @@ function git(repo, args, { input, env, binary = false } = {}) {
   return binary ? result.stdout : result.stdout.trimEnd();
 }
 
+function sourceBlob(repo, revision) {
+  const [mode, , blob] = git(repo, ['ls-tree', revision, '--', SOURCE_PATH]).split(/\s+/);
+  return mode === '100644' || mode === '100755' ? blob : null;
+}
+
+function firstParents(repo, head, limit = MAX_HISTORY) {
+  return git(repo, ['rev-list', '--first-parent', `--max-count=${limit}`, head]).split('\n');
+}
+
 // null signals that the cursor cannot be proven to belong to this first-parent view.
 export function history(repo, head, cursor, limit = MAX_HISTORY) {
   if (!oid(head) || (cursor != null && !oid(cursor))) throw new Error('Expected immutable Git revisions');
   if (cursor == null) {
-    const [mode, , blob] = git(repo, ['ls-tree', head, '--', SOURCE_PATH]).split(/\s+/);
-    return [utcRow({ revision: head, at: git(repo, ['show', '-s', '--format=%cI', head]),
-      blob: mode === '100644' || mode === '100755' ? blob : null })];
+    const blob = sourceBlob(repo, head);
+    return [utcRow({ revision: head, at: git(repo, ['show', '-s', '--format=%cI', head]), blob })];
   }
   if (head === cursor) return [];
-  if (!git(repo, ['rev-list', '--first-parent', `--max-count=${limit}`, head]).split('\n').includes(cursor)) return null;
+  if (!firstParents(repo, head, limit).includes(cursor)) return null;
+  return replayRange(repo, head, cursor);
+}
+
+function replayRange(repo, head, cursor, paths = [SOURCE_PATH]) {
   const log = git(repo, ['log', '--first-parent', '--diff-merges=first-parent', '--reverse', '--no-renames',
-    '--format=%H %cI', '--raw', '--no-abbrev', `${cursor}..${head}`, '--', SOURCE_PATH]);
+    '--format=%H %cI', '--raw', '--no-abbrev', `${cursor}..${head}`, '--', ...paths]);
   const result = [];
   let row;
   for (const line of log.split('\n').filter(Boolean)) {
@@ -109,7 +128,61 @@ export function* rows(repo, metadata) {
   }
 }
 
-export function fetchHistory(repo, cursor, upstream = UPSTREAM) {
+export function recoverHistory(repo, head, cursor, { initial = INITIAL_COMMIT, compact = COMPACT_BRIDGE, fetchPrevious } = {}) {
+  if (!oid(head) || !oid(cursor)) throw new Error('Expected immutable Git revisions');
+  const newer = [];
+  const boundaries = [];
+  const seen = new Set([head]);
+  let tip = head;
+  let remaining = MAX_HISTORY;
+  let metadata;
+  for (;;) {
+    const ancestry = firstParents(repo, tip, remaining + 1);
+    // Every squash retains the initial commit. The pinned old tip proves the original path to it.
+    if (ancestry.includes(cursor) && (cursor !== initial || tip === initial || ancestry.includes(compact.before))) {
+      metadata = [...replayRange(repo, tip, cursor, RECOVERY_PATHS), ...newer.reverse().flat()];
+      break;
+    }
+    const anchor = ancestry.at(-2);
+    if (!anchor || ancestry.at(-1) !== initial) {
+      throw new Error(`Cannot establish upstream first-parent continuity within the ${MAX_HISTORY}-commit recovery budget`);
+    }
+    const [parent, tree, ...message] = git(repo, ['log', '-1', '--format=%P%n%T%n%B', anchor]).split('\n');
+    const legacy = anchor === compact.after;
+    const previous = legacy ? compact.before : /^chore: squash main to its initial commit\n\nPrevious main: ([0-9a-f]{40})$/
+      .exec(message.join('\n'))?.[1];
+    if (parent !== initial || !oid(previous) || seen.has(previous) || ancestry.includes(previous)) {
+      throw new Error('Cannot establish upstream first-parent continuity');
+    }
+
+    // Charge the replacement commit, while replaying its observation from the previous history.
+    remaining -= ancestry.length - 1;
+    newer.push(replayRange(repo, tip, anchor, RECOVERY_PATHS));
+    fetchPrevious?.(previous, remaining + 1);
+    const [revision, previousTree] = git(repo, ['log', '-1', '--format=%H %T', previous]).split(' ');
+    if (revision !== previous || (!legacy && previousTree !== tree)) throw new Error('Invalid upstream squash tree');
+    const blob = sourceBlob(repo, anchor);
+    if (legacy && (blob !== compact.blob || sourceBlob(repo, previous) !== compact.blob)) {
+      throw new Error('Invalid upstream compact-history boundary');
+    }
+    if (blob) boundaries.push({ blob });
+
+    seen.add(previous);
+    tip = previous;
+  }
+  if (fetchPrevious) warmBlobs(repo, [...metadata, ...boundaries]);
+  for (const blob of new Set(boundaries.map(row => row.blob))) {
+    const [type, size] = git(repo, ['cat-file', '--batch-check=%(objecttype) %(objectsize)'], {
+      input: blob + '\n', env: { GIT_NO_LAZY_FETCH: '1' },
+    }).split(' ');
+    if (type !== 'blob' || !/^\d+$/.test(size) || Number(size) <= MAX_BLOB && damagedBlobs(repo, new Set([blob])).size) {
+      throw new Error('Missing or damaged upstream boundary blob');
+    }
+  }
+  return metadata;
+}
+
+export function fetchHistory(repo, cursor, upstream = UPSTREAM, { initial = INITIAL_COMMIT, compact = COMPACT_BRIDGE } = {}) {
   git(repo, ['init', '-q']);
   git(repo, ['remote', 'add', 'origin', upstream]);
   git(repo, ['config', 'remote.origin.promisor', 'true']);
@@ -119,13 +192,27 @@ export function fetchHistory(repo, cursor, upstream = UPSTREAM) {
     git(repo, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', `--depth=${depth}`,
       'origin', head ?? 'refs/heads/main']);
     head ??= git(repo, ['rev-parse', 'FETCH_HEAD']);
+    if (cursor === initial && head !== cursor) {
+      if (firstParents(repo, head).includes(initial)) break;
+      continue;
+    }
     const metadata = history(repo, head, cursor);
     if (metadata) {
       warmBlobs(repo, metadata);
       return { head, metadata };
     }
   }
-  throw new Error('Checkpoint is outside the bounded upstream first-parent history or upstream was rewritten');
+  const ancestry = firstParents(repo, head);
+  if (ancestry.length === MAX_HISTORY && ancestry.at(-1) !== initial) {
+    // The oldest replayable commit needs one more slot for its cursor or shared initial parent.
+    git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--filter=blob:none', `--depth=${MAX_HISTORY + 1}`,
+      'origin', head]);
+  }
+  const metadata = recoverHistory(repo, head, cursor, { initial, compact, fetchPrevious(previous, depth) {
+    git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--filter=blob:none', `--depth=${depth}`,
+      'origin', previous]);
+  } });
+  return { head, metadata };
 }
 
 function publicationBase(repo) {

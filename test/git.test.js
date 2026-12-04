@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { fetchHistory, history, rows, readPublication, publish, DATA_REF, GUARD_REF } from '../src/git.js';
+import { fetchHistory, history, recoverHistory, rows, readPublication, publish, DATA_REF, GUARD_REF } from '../src/git.js';
 import { advance, render } from '../src/state.js';
 
 function repository(t) {
@@ -79,6 +79,170 @@ test('deepens the pinned upstream view and hydrates only the required source blo
   const view = fetchHistory(target, cursor, pathToFileURL(source.dir).href);
   assert.equal(view.head, source.git('rev-parse', 'HEAD'));
   assert.deepEqual([...rows(target, view.metadata)].map(row => row.json), [{ value: 42 }]);
+});
+
+function rewrittenHistory(t) {
+  const { dir, git } = repository(t);
+  git('commit', '--allow-empty', '-qm', 'initial');
+  const initial = git('rev-parse', 'HEAD');
+  mkdirSync(join(dir, 'data'));
+  const observation = value => {
+    writeFileSync(join(dir, 'data/kyiv-region.json'), JSON.stringify({ value }));
+    git('add', 'data');
+    git('commit', '-qm', `regional observation ${value}`);
+    return git('rev-parse', 'HEAD');
+  };
+  const cursor = observation(1);
+  const oldChange = observation(2);
+  const before = observation(3);
+  const tree = git('rev-parse', `${before}^{tree}`);
+  const blob = git('rev-parse', `${before}:data/kyiv-region.json`);
+  writeFileSync(join(dir, 'README'), 'changed outside the regional source');
+  git('add', 'README');
+  git('commit', '-qm', 'change other files');
+  const otherTree = git('rev-parse', 'HEAD^{tree}');
+  const squash = (previous = before, snapshot = tree) => git('commit-tree', snapshot, '-p', initial,
+    '-m', 'chore: squash main to its initial commit', '-m', `Previous main: ${previous}`);
+  const continueFrom = after => {
+    git('switch', '--detach', after);
+    rmSync(join(dir, 'data/kyiv-region.json'), { recursive: true });
+    return observation(4);
+  };
+  return { dir, git, initial, cursor, oldChange, before, blob, otherTree, squash, continueFrom };
+}
+
+test('recovers the pinned compact-history bridge by matching both regional blobs', t => {
+  const { dir, git, initial, cursor, oldChange, before, blob, otherTree, continueFrom } = rewrittenHistory(t);
+  const after = git('commit-tree', otherTree, '-p', initial, '-m', 'compact snapshot');
+  const head = continueFrom(after);
+  const compact = { before, after, blob };
+  assert.equal(history(dir, head, cursor), null);
+  const metadata = recoverHistory(dir, head, cursor, { initial, compact });
+  assert.deepEqual([...rows(dir, metadata)].map(row => [row.revision, row.json.value]),
+    [[oldChange, 2], [before, 3], [head, 4]]);
+  assert.throws(() => recoverHistory(dir, head, cursor, { initial, compact: { ...compact, before: oldChange } }),
+    /boundary/i);
+  assert.throws(() => recoverHistory(dir, head, cursor, { initial, compact: { ...compact, blob: 'a'.repeat(40) } }),
+    /boundary/i);
+});
+
+test('recovers through successive squashes with identical trees and ordered first-parent ranges', t => {
+  const { dir, initial, cursor, oldChange, before, squash, continueFrom } = rewrittenHistory(t);
+  const after = squash();
+  const firstHead = continueFrom(after);
+  const secondSquash = squash(firstHead, `${firstHead}^{tree}`);
+  const metadata = recoverHistory(dir, secondSquash, cursor, { initial });
+  assert.deepEqual([...rows(dir, metadata)].map(row => [row.revision, row.json.value]),
+    [[oldChange, 2], [before, 3], [firstHead, 4]]);
+  assert.deepEqual(recoverHistory(dir, after, before, { initial }), []);
+});
+
+test('fetches past successive squashes when the checkpoint is at their shared initial commit', t => {
+  const { dir, git, initial, cursor, oldChange, before, blob, otherTree, squash, continueFrom } = rewrittenHistory(t);
+  const after = git('commit-tree', otherTree, '-p', initial, '-m', 'compact snapshot');
+  const firstHead = continueFrom(after);
+  const head = squash(firstHead, `${firstHead}^{tree}`);
+  git('config', 'uploadpack.allowFilter', 'true');
+  git('config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const fetch = tip => {
+    git('update-ref', 'refs/heads/main', tip);
+    const target = mkdtempSync(join(tmpdir(), 'prepared-root-test-'));
+    t.after(() => rmSync(target, { recursive: true, force: true }));
+    const view = fetchHistory(target, initial, pathToFileURL(dir).href, { initial, compact: { before, after, blob } });
+    assert.equal(view.head, tip);
+    return [...rows(target, view.metadata)].map(row => [row.revision, row.json.value]);
+  };
+
+  assert.deepEqual(fetch(head), [[cursor, 1], [oldChange, 2], [before, 3], [firstHead, 4]]);
+  assert.throws(() => fetch(squash('a'.repeat(40))), /git fetch failed/i);
+  assert.throws(() => fetch(squash(firstHead)), /squash tree/i);
+  assert.throws(() => fetch(squash(cursor, `${cursor}^{tree}`)), /continuity/i);
+  assert.deepEqual(fetch(before), [[cursor, 1], [oldChange, 2], [before, 3]]);
+  assert.deepEqual(fetch(initial), []);
+});
+
+function extendHistory(dir, git, parent, count) {
+  const commit = 'commit refs/recovery-budget\ncommitter Tester <tester@example.invalid> 1 +0000\ndata 7\npadding\n';
+  const input = `${commit}from ${parent}\n\n${(commit + '\n').repeat(count - 1)}`;
+  const result = spawnSync('git', ['-C', dir, 'fast-import', '--quiet', '--force'], { input, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return git('rev-parse', 'refs/recovery-budget');
+}
+
+test('allows exactly 4,096 recovery commits and rejects one more', t => {
+  const { dir, git, initial, cursor, squash, continueFrom } = rewrittenHistory(t);
+  const anchor = squash(cursor, `${cursor}^{tree}`);
+  const change = continueFrom(anchor);
+  const exact = extendHistory(dir, git, change, 4094);
+  const over = extendHistory(dir, git, exact, 1);
+  git('config', 'uploadpack.allowFilter', 'true');
+  git('config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const fetch = head => {
+    git('update-ref', 'refs/heads/main', head);
+    const target = mkdtempSync(join(tmpdir(), 'prepared-budget-test-'));
+    t.after(() => rmSync(target, { recursive: true, force: true }));
+    const view = fetchHistory(target, cursor, pathToFileURL(dir).href, { initial });
+    assert.equal(view.head, head);
+    return [...rows(target, view.metadata)].map(row => [row.revision, row.json.value]);
+  };
+  assert.deepEqual(fetch(exact), [[change, 4]]);
+  assert.throws(() => fetch(over), /recovery budget/i);
+});
+
+test('rejects a cumulative overrun across individually valid replay ranges and bridges', t => {
+  const { dir, git, initial, cursor, squash, continueFrom } = rewrittenHistory(t);
+  const middle = extendHistory(dir, git, continueFrom(squash()), 2048);
+  const head = extendHistory(dir, git, squash(middle, `${middle}^{tree}`), 2048);
+  assert.throws(() => recoverHistory(dir, head, cursor, { initial }), /recovery budget/i);
+});
+
+test('rejects squash metadata with the wrong tree, malformed SHA, or non-first-parent history', t => {
+  const { dir, git, initial, cursor, otherTree, before, squash } = rewrittenHistory(t);
+  assert.throws(() => recoverHistory(dir, squash(before, otherTree), cursor, { initial }), /tree/i);
+  assert.throws(() => recoverHistory(dir, squash('main'), cursor, { initial }), /continuity/i);
+  const withoutCursor = git('commit-tree', `${before}^{tree}`, '-p', initial, '-m', 'different first parent');
+  const merge = git('commit-tree', `${before}^{tree}`, '-p', withoutCursor, '-p', before, '-m', 'merge');
+  assert.throws(() => recoverHistory(dir, squash(merge), cursor, { initial }), /continuity/i);
+});
+
+test('fails closed when a previous main commit or a replay blob is missing', t => {
+  const { dir, git, initial, cursor, oldChange, before, blob, squash } = rewrittenHistory(t);
+  assert.throws(() => recoverHistory(dir, squash('a'.repeat(40)), cursor, { initial }), /git log failed/i);
+  const head = squash();
+  const replayBlob = git('rev-parse', `${oldChange}:data/kyiv-region.json`);
+  rmSync(join(dir, '.git', 'objects', replayBlob.slice(0, 2), replayBlob.slice(2)));
+  assert.throws(() => [...rows(dir, recoverHistory(dir, head, cursor, { initial }))], /Missing regional Git object/);
+  rmSync(join(dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+  assert.throws(() => recoverHistory(dir, head, before, { initial }), /boundary blob/i);
+});
+
+test('treats an oversized squash boundary as unavailable and replays later observations', t => {
+  const { dir, git, initial, cursor, before, squash, continueFrom } = rewrittenHistory(t);
+  writeFileSync(join(dir, 'data/kyiv-region.json'), Buffer.alloc(21 * 1024 * 1024));
+  git('add', 'data');
+  git('commit', '-qm', 'oversized regional document');
+  const oversized = git('rev-parse', 'HEAD');
+  const head = continueFrom(squash(oversized, `${oversized}^{tree}`));
+  assert.deepEqual([...rows(dir, recoverHistory(dir, head, cursor, { initial }))].slice(1)
+    .map(row => [row.revision, row.json]), [[before, { value: 3 }], [oversized, null], [head, { value: 4 }]]);
+});
+
+test('replays the regional file and ignores descendants of a directory at its path', t => {
+  const { dir, git, initial, before, squash, continueFrom } = rewrittenHistory(t);
+  const path = join(dir, 'data/kyiv-region.json');
+  rmSync(path);
+  mkdirSync(path);
+  writeFileSync(join(path, 'not-the-regional-document'), '{"value":99}');
+  git('add', 'data');
+  git('commit', '-qm', 'replace the document with a directory');
+  const deletion = git('rev-parse', 'HEAD');
+  writeFileSync(join(path, 'not-the-regional-document'), '{"value":100}');
+  git('add', 'data');
+  git('commit', '-qm', 'change the unrelated descendant');
+  const previous = git('rev-parse', 'HEAD');
+  const head = continueFrom(squash(previous, `${previous}^{tree}`));
+  assert.deepEqual([...rows(dir, recoverHistory(dir, head, before, { initial }))].map(row => [row.revision, row.json]),
+    [[deletion, null], [head, { value: 4 }]]);
 });
 
 test('publishes a guarded checkpoint, recovers a lost acknowledgement and fences stale leases', t => {
