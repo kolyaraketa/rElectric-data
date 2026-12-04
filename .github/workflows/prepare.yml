@@ -31,7 +31,11 @@ jobs:
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: '24'
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 2
       - run: npm test
+        timeout-minutes: 2
+      - run: npm run test:renderer
         timeout-minutes: 2
       - name: Build a read-only preview
         if: github.event_name == 'workflow_dispatch'
@@ -61,6 +65,8 @@ jobs:
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: '24'
+      - run: npm ci --ignore-scripts --omit=dev
+        timeout-minutes: 2
       - run: npm test
         timeout-minutes: 2
       - name: Publish a consistent snapshot

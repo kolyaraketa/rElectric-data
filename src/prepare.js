@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
 
@@ -16,8 +17,9 @@ const [mode, reference, revision, output, clock] = process.argv.slice(2);
 if (mode === 'local' && reference && revision && output) {
   const now = clock == null ? Date.now() : isoMillis(clock);
   if (now == null) throw new Error('Expected a UTC ISO timestamp');
-  const result = advance(emptyState(), rows(reference, history(reference, revision, null)), now);
+  const result = await withScheduleImages(advance(emptyState(), rows(reference, history(reference, revision, null)), now), now);
   const files = render(result.state);
+  for (const [path, { blob }] of imageEntries(result.state.images)) files[path] = result.pngs.get(blob);
   mkdirSync(output);
   for (const [path, bytes] of Object.entries(files)) {
     const dest = join(output, path);
@@ -30,7 +32,7 @@ if (mode === 'local' && reference && revision && output) {
     || process.env.GITHUB_REPOSITORY !== 'kolyaraketa/rElectric-data'
     || process.env.DATA_PUBLICATION_ENABLED !== 'true')) throw new Error('Publication is disabled');
   const repo = process.cwd();
-  const { base, state } = readPublication(repo);
+  const { base, state, damagedImages } = readPublication(repo);
   if (mode === 'publish' && !base && process.env.ALLOW_DATA_BOOTSTRAP !== 'true') {
     throw new Error('Publication bootstrap requires explicit manual dispatch');
   }
@@ -39,11 +41,13 @@ if (mode === 'local' && reference && revision && output) {
     // Expire silence only through the start of the pinned-head read.
     const timerHorizon = Date.now();
     const { head, metadata } = fetchHistory(work, state.cursor);
-    const result = advance(state, rows(work, metadata), Date.now(), timerHorizon);
+    const result = await withScheduleImages(
+      advance(state, rows(work, metadata), Date.now(), timerHorizon), timerHorizon, { damagedImages },
+    );
     const files = render(result.state);
     describe(result, head, files);
     if (mode === 'publish' && result.changed) {
-      console.log('Published ' + publish(repo, base, result.state));
+      console.log('Published ' + publish(repo, base, result.state, result.pngs));
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

@@ -1,5 +1,6 @@
 import { classify, DISTRICTS } from './emergency.js';
 import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
+import { IMAGE_MANIFEST, advanceImageDays, imageManifest, recoverImageDays } from './schedule-images.js';
 import { isoMillis } from './time.js';
 
 export const REGION = 'kyiv-region';
@@ -155,6 +156,8 @@ export function advance(previous, observations, now, timerHorizon = now) {
   const state = structuredClone(previous);
   let changed = false;
   let count = 0;
+  let previousSchedule;
+  let imageDays;
   const seen = new Set([previous.cursor]);
 
   for (const row of observations) {
@@ -165,7 +168,12 @@ export function advance(previous, observations, now, timerHorizon = now) {
     }
     seen.add(row.revision);
     state.logicalAt = Math.max(state.logicalAt ?? at, at);
+    const before = state.schedule;
     changed = observe(state, row, state.logicalAt) || changed;
+    if (before !== state.schedule) {
+      imageDays = advanceImageDays(imageDays ?? previous.images?.days ?? recoverImageDays(previous), before, state.schedule);
+      previousSchedule = before;
+    }
     state.cursor = row.revision;
     count++;
   }
@@ -176,6 +184,10 @@ export function advance(previous, observations, now, timerHorizon = now) {
   if (!changed) return { changed, state: previous };
   state.generation++;
   state.publishedAt = iso(at);
+  if (previousSchedule !== undefined) {
+    delete state.images;
+    return { changed, state, previousSchedule, previousImages: previous.images, imageDays };
+  }
   return { changed, state };
 }
 
@@ -191,6 +203,7 @@ export function render(state) {
     'v1/events.json': { ...header, firstId: state.events[0]?.id ?? null, lastId: state.lastId,
       firstPreviousDigest: state.firstPreviousDigest, lastDigest: state.lastDigest, events: state.events },
   };
+  if (state.images) files[IMAGE_MANIFEST] = imageManifest(state.images);
   const { hash: scheduleHash, dates, any, source, groups } = state.schedule ?? {};
   for (const group of GROUPS) {
     files[`v1/groups/${group}.json`] = { ...header, timezone: 'Europe/Kyiv',

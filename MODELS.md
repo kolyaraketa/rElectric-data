@@ -1,6 +1,6 @@
 # Prepared data contract
 
-The candidate's v1 files are compact UTF-8 JSON. Each top-level snapshot, group, emergency, and event file carries `version: 1`, `region: "kyiv-region"`, a durable UUID `streamId`, monotonically increasing `generation`, and UTC `publishedAt`. Use the same full Git commit SHA for multi-file reads. The combined snapshot gives a coherent single read. `checkpoint.json` is internal publisher state. This candidate replaces the unpublished review candidate's v1 checkpoint and wire contract.
+The candidate's v1 JSON files use compact UTF-8. Each top-level snapshot, group, emergency, and event file carries `version: 1`, `region: "kyiv-region"`, a durable UUID `streamId`, monotonically increasing `generation`, and UTC `publishedAt`. Use the same full Git commit SHA for multi-file reads. The combined snapshot gives a coherent single read. `checkpoint.json` is internal publisher state. This candidate replaces the unpublished review candidate's v1 checkpoint and wire contract.
 
 | Path | Contents |
 | --- | --- |
@@ -9,6 +9,9 @@ The candidate's v1 files are compact UTF-8 JSON. Each top-level snapshot, group,
 | `v1/emergency.json` | Current evidence and last confirmed status by district |
 | `v1/events.json` | Inclusive `firstId` and `lastId`, boundary digests, and events in sequence |
 | `v1/payloads/<sha256>.json` | Exact UTF-8 payload bytes for one retained transition, including the final newline |
+| `v1/images/GPV6.2.json` | Accepted upstream `revision`, regional `scheduleHash`, regional `previousRevision`, per-date `comparisons`, renderer fingerprint, and PNG paths and Git blob IDs |
+| `v1/images/GPV6.2.png` | Plain GPV 6.2 chart |
+| `v1/images/GPV6.2-changes.png` | GPV 6.2 chart with confirmed changes from the latest material update to each Kyiv date |
 
 ## Schedule
 
@@ -21,6 +24,14 @@ Malformed regional, day, and GPV containers leave the accepted schedule in place
 Display intervals are half-open pairs of civil minutes from 0 to 1440. Forecast intervals are UTC millisecond pairs with a third `restorationKnown` flag. Adjacent windows merge across midnight. At midnight, only an explicitly powered first half-hour of the following date confirms restoration. An adjacent known outage extends the window. Ambiguous or nonexistent DST boundaries omit the affected UTC interval and set `forecastValid` to false.
 
 The group digest covers the compact JSON encoding of `[dates, { intervals, complete, forecastValid, forecast }]`. The regional digest covers `[dates, any, groupHashes]` in GPV order. Provenance, verification clocks, and emergency evidence are outside the schedule digest.
+
+The standalone PNG model projects each accepted group and Kyiv date into 48 ordered civil half-hours. A covered half-hour is off. An uncovered half-hour is on for a complete day and unknown for an incomplete day. A missing group or day has a separate missing row. The accepted source clocks supply the chart metadata.
+
+`prepareScheduleChart(schedule, { previous, group, date })` defaults to GPV 6.2 and its available dated rows. Pass a different GPV group or use `group: null` with a Kyiv date for the all-groups matrix. Its rows carry parallel slot and change arrays. Changes compare the same group, date, and half-hour across accepted schedules. On to off is `added` and off to on is `cancelled`. Unchanged, unknown, and missing comparisons yield no overlay. `renderSchedulePng(chart)` consumes this projection.
+
+Publication includes the GPV 6.2 manifest and both PNG paths once a schedule is accepted. Read them at the same pinned commit as the snapshot and match the manifest revision and hash to the accepted schedule. In `comparisons[date]`, `revision` is the latest accepted revision that changed that date's display inputs and `previousRevision` identifies its comparison baseline. Polls, changes to other dates, and midnight rollover keep a date's comparison until its own display inputs change. Catch-up applies each accepted revision in order. A date with no known baseline has no highlight. Identical images can share a Git blob.
+
+The checkpoint keeps the two active dates' comparison inputs, render input hashes, and PNG blob IDs. Legacy checkpoints rebuild comparisons from available retained history and saved prior inputs. The publisher checks every chunk CRC and decodes new PNGs. It reuses content-verified blobs for identical inputs. After a successful fetch, it can repair missing or damaged PNGs in the next atomic generation if both refs agree and the checkpoint and JSON tree validate. Renderer updates and image repairs can add a generation without creating an event. A fetch, validation, or render failure leaves both refs at the prior generation.
 
 ## Emergency
 

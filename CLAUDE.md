@@ -1,10 +1,11 @@
 # rElectric Data
 
-This independent Node.js 24 service prepares the twelve GPV schedules and seven emergency classifications for Kyiv Oblast. It uses Node built-ins and Git. [MODELS.md](MODELS.md) defines the candidate v1 contract. The read-only references are upstream PR [#16](https://github.com/uapowerguardkit/outage-data-ua/pull/16), the unmerged emergency proposal [#17](https://github.com/uapowerguardkit/outage-data-ua/pull/17), and rElectric production [8ef4be5](https://github.com/kolyaraketa/rElectric/tree/8ef4be5fbe31964abb4b76aea5222a1d785f3b7e).
+This independent Node.js 24 service prepares the twelve GPV schedules and seven emergency classifications for Kyiv Oblast. Snapshot preparation uses Node built-ins and Git. GPV 6.2 images use the locked WebAssembly renderer. [MODELS.md](MODELS.md) defines the candidate v1 contract. The read-only references are upstream PR [#16](https://github.com/uapowerguardkit/outage-data-ua/pull/16), the unmerged emergency proposal [#17](https://github.com/uapowerguardkit/outage-data-ua/pull/17), and rElectric production [8ef4be5](https://github.com/kolyaraketa/rElectric/tree/8ef4be5fbe31964abb4b76aea5222a1d785f3b7e).
 
 ## Local commands
 
 ```sh
+npm ci --ignore-scripts
 npm test
 node scripts/parity.js ../rElectric
 npm run replay -- /path/to/outage-data-ua
@@ -13,6 +14,20 @@ node src/prepare.js local /path/to/outage-data-ua a6307a9713492814ac9ad70a6b8cd5
 
 Use a new output directory. Replay and parity take local reference checkouts and read pinned Git objects. Replay needs the Kyiv Oblast blobs across the entire range. Use a full clone or a prehydrated partial clone. The fixture preserves the provider's Ukrainian text and its commit, blob, and attention hashes.
 
+## Standalone schedule PNGs
+
+```sh
+npm ci --ignore-scripts
+npm run test:renderer
+mkdir -p out
+node scripts/render-schedule.js test/fixtures/gpv-6-2-current.json out/gpv-6-2.png
+node scripts/render-schedule.js test/fixtures/gpv-6-2-current.json out/gpv-6-2-changes.png test/fixtures/gpv-6-2-previous.json
+```
+
+The CLI reads local v1 snapshots and creates a GPV 6.2 PNG at a new output path. Compare revisions from the same stream in generation order. The review job runs the separate renderer suite after the preparation tests. The example snapshot was prepared from the Kyiv Oblast data accepted on 4 December 2026 at 08:25 Kyiv time. The previous fixture is synthetic and exercises one added and one cancelled half-hour.
+
+The standalone layout follows the published GPV 6.2 image. The all-groups layout uses the same cell and grid renderer. The bundled Liberation Sans 2.1.5 font and locked WebAssembly rasterizer keep rendering independent of host fonts and browsers. Chromium text antialiasing and upstream palette quantization account for visible pixel differences. The two GPV 6.2 fixture outputs are 1325 × 413 pixels. A second dated row adds 57 pixels. Change swatches use local red and green fills and Ukrainian labels. The upstream frame, chart styles and outage icon were inspected read-only. The outage paths are bundled under the upstream MIT license. [Published GPV 6.2 PNG](https://github.com/uapowerguardkit/outage-data-ua/blob/cbe50f1880e35e45100e6273b6d4a5053c6aa5c1/images/kyiv-region/gpv-6-2-emergency.png) · [Published matrix PNG](https://github.com/uapowerguardkit/outage-data-ua/blob/cbe50f1880e35e45100e6273b6d4a5053c6aa5c1/images/kyiv-region/gpv-all-today.png)
+
 ## Processing and publication
 
 1. Pin upstream `main` and read changes to `data/kyiv-region.json` in first-parent order. Deepen the shallow fetch to 512 and then 4,096 commits when needed. A fresh stream starts at the pinned head. A missing ancestor or unreadable Git object aborts catch-up. A deleted, malformed, unsupported, or oversized regional document is an unavailable observation and catch-up can continue to later commits.
@@ -20,12 +35,15 @@ Use a new output directory. Replay and parity take local reference checkouts and
 3. Persist the upstream cursor, clocks, stream identity, generation, latest 128 events and their immutable payloads in one tree. Publish on accepted-content or evidence changes, a verification refresh, 96 regional revisions since the saved cursor, or an hourly heartbeat. The heartbeat measures the service's progress even when upstream has stopped updating.
 4. Push one root commit to both `prepared-data-v1` and `prepared-data-v1-guard` in one atomic transaction, with exact leases on both refs. A retry rereads both refs and validates the checkpoint, event chain, and full generated tree before proceeding. A lost acknowledgement counts as success only if both refs point to the exact attempted commit. A concurrent writer must recompute from the winning checkpoint. GitHub controls retention of unreachable commits and caches.
 
-The workflow targets minutes 02, 07, …, 57. GitHub can delay or skip scheduled runs. Manual dispatch defaults to read-only preview in its own concurrency group. Publication is gated on the default branch, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+The producer prepares and decodes new GPV 6.2 PNGs before building the transaction. It loads WebAssembly for new inputs or image repair. The same guarded commit contains the PNGs, their provenance manifest, and the JSON outputs. Recovery verifies the guarded refs, checkpoint and JSON tree before rebuilding PNGs. See the per-date comparison rules in [MODELS.md](MODELS.md).
+
+The workflow targets minutes 03, 08, …, 58. GitHub can delay or skip scheduled runs. Both jobs install the locked dependencies with lifecycle scripts disabled before testing. The publication job installs only runtime dependencies, including the PNG decoder. Manual dispatch defaults to read-only preview in its own concurrency group. Publication is gated on the default branch, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 ## Operations and recovery
 
 - Keep publication disabled during review. Before release, verify in GitHub that the workflow actor can create both generated refs and perform atomic, force-with-lease updates to both. Use rules scoped to those two refs to block deletion and direct writes by other actors. Keep the normal source-branch rules. Verify the ruleset and minimum token access in a separately authorized hosted run.
 - Detect a stall when `publishedAt` is 90 minutes old or the guard ref disagrees. Inspect the workflow conclusion, branch rules, and upstream cursor ancestry. A current heartbeat with an old schedule verification timestamp or expired emergency evidence indicates an upstream problem. Treat a failed push as ambiguous until both refs are reread.
+- If fetch fails for the guarded publication commit, verify `origin` and retry from a clean checkout. If it still reports a missing remote object, save the guarded commit ID and Git diagnostic. Keep both publication refs in place. Ask the repository administrator to restore the exact objects from a verified copy or contact GitHub Support, then confirm a clean fetch and checkpoint validation before resuming. A filtered fetch can omit blobs and cannot establish that origin can serve the complete publication.
 - Recover from the latest independently recorded, validated generation. Preserve its stream ID, cursor, event digest, and sequence. A single-ref rollback or deletion fails closed while the other ref anchors the current generation. If both refs are lost, use the saved generation or explicitly authorize a new stream and perform a snapshot-only consumer handoff. Moving both refs together out of band can defeat the publisher's mirror check. The consumer must keep its own durable high-water mark.
 - For a gap beyond 4,096 commits, review a temporarily larger bound and validate local replay from the saved cursor before publishing. For an upstream rewrite, establish a trusted continuation or explicitly reset the stream. Replay only covers changes committed upstream. A repeated undated banner can stay fresh through successful parses, and unfamiliar wording and mixed geographic scopes can yield `unknown`.
 

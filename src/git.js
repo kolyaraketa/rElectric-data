@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { blobId, imageEntries, validSchedulePng } from './schedule-images.js';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -150,36 +151,100 @@ function readCheckpoint(repo, base) {
   return state;
 }
 
-export function readPublication(repo) {
-  const base = publicationBase(repo);
-  if (!base) return { base, state: emptyState(randomUUID()) };
-  git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', base]);
-  const state = readCheckpoint(repo, base);
-  const files = Object.entries(render(state));
-  const expected = new Map(files.map(([path, bytes]) => [path,
-    createHash('sha1').update(`blob ${Buffer.byteLength(bytes)}\0`).update(bytes).digest('hex')]));
-  const entries = git(repo, ['ls-tree', '-r', base]).split('\n');
-  if (entries.length !== files.length || entries.some(line => {
-    const [fields, path] = line.split('\t');
-    const [mode, type, blob] = fields.split(' ');
-    return mode !== '100644' || type !== 'blob' || expected.get(path) !== blob;
-  })) throw new Error('Publication tree disagrees with its checkpoint');
-  return { base, state };
+function damagedBlobs(repo, ids) {
+  if (!ids.size) return new Set();
+  let bytes;
+  try {
+    bytes = git(repo, ['cat-file', '--batch'], { input: [...ids].join('\n') + '\n', binary: true,
+      env: { GIT_NO_LAZY_FETCH: '1' } });
+  } catch {
+    return ids;
+  }
+  let offset = 0;
+  const damaged = new Set();
+  for (const id of ids) {
+    const end = bytes.indexOf(10, offset);
+    if (end < 0) return ids;
+    const [object, type, size] = bytes.toString('ascii', offset, end).split(' ');
+    offset = end + 1;
+    if (object === id && type === 'missing') {
+      damaged.add(id);
+      continue;
+    }
+    const next = offset + Number(size);
+    if (object !== id || type !== 'blob' || !/^\d+$/.test(size) || bytes[next] !== 10) return ids;
+    if (blobId(bytes.subarray(offset, next)) !== id) damaged.add(id);
+    offset = next + 1;
+  }
+  return damaged;
 }
 
-export function publish(repo, base, state) {
+function verifyPublicationTree(repo, base, state) {
+  const expected = new Map(Object.entries(render(state)).map(([path, bytes]) => [path, blobId(bytes)]));
+  const images = new Map(imageEntries(state.images).map(([path, image]) => [path, image.blob]));
+  const confirmed = new Set();
+  const damaged = new Set();
+  for (const line of git(repo, ['ls-tree', '-r', base]).split('\n')) {
+    const [fields, path] = line.split('\t');
+    const [mode, type, blob] = fields.split(' ');
+    const regular = mode === '100644' && type === 'blob';
+    if (images.has(path)) {
+      const wanted = images.get(path);
+      if (regular && wanted === blob) confirmed.add(blob);
+      else damaged.add(wanted);
+      images.delete(path);
+    } else {
+      if (!regular || expected.get(path) !== blob) throw new Error('Publication tree disagrees with its checkpoint');
+      expected.delete(path);
+    }
+  }
+  if (expected.size) throw new Error('Publication tree disagrees with its checkpoint');
+  return new Set([...damaged, ...images.values(), ...damagedBlobs(repo, confirmed)]);
+}
+
+export function readPublication(repo) {
+  const base = publicationBase(repo);
+  if (!base) return { base, state: emptyState(randomUUID()), damagedImages: new Set() };
+  try {
+    git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', base]);
+  } catch (cause) {
+    throw new Error(`Cannot fetch guarded publication ${base} from origin. Verify origin and retry from a clean checkout. `
+      + 'If remote objects are missing, ask the repository administrator to restore the exact objects from a verified copy '
+      + 'or contact GitHub Support. Keep both publication refs in place.', { cause });
+  }
+  const state = readCheckpoint(repo, base);
+  return { base, state, damagedImages: verifyPublicationTree(repo, base, state) };
+}
+
+export function publish(repo, base, state, pngs = new Map()) {
   validateCheckpoint(state);
+  if (state.schedule && !state.images) throw new Error('Missing schedule PNGs');
+  let previous;
+  let damaged;
   if (base !== '') {
     if (!oid(base)) throw new Error('Invalid publication base');
-    const previous = readCheckpoint(repo, base);
+    previous = readCheckpoint(repo, base);
     const anchor = digestAt({ ...state, firstId: state.events[0]?.id ?? null }, previous.lastId);
     if (state.streamId !== previous.streamId || state.generation !== previous.generation + 1
       || state.lastId < previous.lastId || state.logicalAt < previous.logicalAt
       || state.publishedAt < previous.publishedAt || anchor != null && anchor !== previous.lastDigest) {
       throw new Error('Invalid publication continuation');
     }
+    damaged = verifyPublicationTree(repo, base, previous);
   } else if (state.generation !== 1) {
     throw new Error('Invalid publication bootstrap');
+  }
+  const images = imageEntries(state.images);
+  const previousImages = imageEntries(previous?.images).map(([, image]) => image);
+  const fresh = new Map();
+  for (const [, { key, blob }] of images) {
+    if (pngs.has(blob)) {
+      const bytes = pngs.get(blob);
+      if (!validSchedulePng(bytes) || blobId(bytes) !== blob) throw new Error('Invalid schedule PNG blob');
+      fresh.set(blob, bytes);
+    } else if (damaged?.has(blob) || !previousImages.some(image => image.key === key && image.blob === blob)) {
+      throw new Error('Missing schedule PNG blob');
+    }
   }
   const stamp = state.publishedAt;
   const scratch = mkdtempSync(join(tmpdir(), 'prepared-index-'));
@@ -187,10 +252,13 @@ export function publish(repo, base, state) {
     GIT_AUTHOR_NAME: 'rElectric Data', GIT_AUTHOR_EMAIL: 'actions@users.noreply.github.com',
     GIT_COMMITTER_NAME: 'rElectric Data', GIT_COMMITTER_EMAIL: 'actions@users.noreply.github.com' };
   try {
+    for (const input of fresh.values()) git(repo, ['hash-object', '-w', '--stdin'], { input });
+    if (damagedBlobs(repo, new Set(fresh.keys())).size) throw new Error('Could not store schedule PNG blob');
     const entries = Object.entries(render(state)).map(([path, input]) => {
       const blob = git(repo, ['hash-object', '-w', '--stdin'], { input });
       return `100644 ${blob}\t${path}\n`;
     });
+    for (const [path, { blob }] of images) entries.push(`100644 ${blob}\t${path}\n`);
     git(repo, ['update-index', '--index-info'], { input: entries.join(''), env });
     const tree = git(repo, ['write-tree'], { env });
     const commit = git(repo, ['commit-tree', tree, '-m', 'Publish prepared data v1'], { env });

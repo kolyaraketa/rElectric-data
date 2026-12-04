@@ -3,10 +3,17 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "test": "node --test",
+    "test:renderer": "node --test scripts/check-schedule-renderer.js",
     "prepare:data": "node src/prepare.js",
     "replay": "node scripts/replay.js"
+  },
+  "dependencies": {
+    "@resvg/resvg-wasm": "2.6.2",
+    "pngjs": "7.0.0"
   }
 }
