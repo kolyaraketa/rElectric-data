@@ -2,8 +2,6 @@ name: Prepare Kyiv Oblast data
 
 on:
   pull_request:
-  schedule:
-    - cron: '3-58/5 * * * *'
   workflow_dispatch:
     inputs:
       publish:
@@ -55,7 +53,7 @@ jobs:
       github.repository == 'kolyaraketa/rElectric-data' &&
       github.ref_name == github.event.repository.default_branch &&
       vars.ENABLE_DATA_PUBLICATION == 'true' &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+      github.event_name == 'workflow_dispatch' && inputs.publish
     permissions:
       contents: write
     runs-on: ubuntu-24.04

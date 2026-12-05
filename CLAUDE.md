@@ -37,7 +37,30 @@ The standalone layout follows the published GPV 6.2 image. The all-groups layout
 
 The producer prepares and decodes new GPV 6.2 and all-group PNGs before building the transaction. It loads WebAssembly for new inputs or image repair. The same guarded commit contains the six PNG paths, their provenance manifests, and the JSON outputs. Recovery verifies the guarded refs, checkpoint and JSON tree before rebuilding PNGs. See the group and date comparison rules in [MODELS.md](MODELS.md).
 
-The workflow targets minutes 03, 08, …, 58. GitHub can delay or skip scheduled runs. Both jobs install the locked dependencies with lifecycle scripts disabled before testing. The publication job installs only runtime dependencies, including the PNG decoder. Manual dispatch defaults to read-only preview in its own concurrency group. Publication is gated on the default branch, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+Both jobs install the locked dependencies with lifecycle scripts disabled before testing. The publication job installs only runtime dependencies, including the PNG decoder. Manual dispatch defaults to read-only preview in its own concurrency group. Publication is gated on the default branch, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit.
+
+## External schedule trigger
+
+The standalone [Apps Script](scheduler/Code.gs) dispatches `prepare.yml` on `main` every five minutes with `publish=true` and `bootstrap=false`. It logs the workflow run ID after GitHub accepts the dispatch. Publication still requires `ENABLE_DATA_PUBLICATION=true`. [GitHub dispatch contract](https://docs.github.com/en/rest/actions/workflows?apiVersion=2026-03-10#create-a-workflow-dispatch-event)
+
+### Install and verify
+
+1. With the owning Google account, open the [Apps Script dashboard](https://script.google.com/home) and select **New project**. In **Editor**, replace the contents of `Code.gs` with the complete [scheduler source](scheduler/Code.gs) and save. Keep the project private. [Installable trigger ownership](https://developers.google.com/apps-script/guides/triggers/installable#restrictions)
+2. In **Project Settings → Script properties → Add script property**, enter `GITHUB_TOKEN` and the existing fine-grained PAT scoped to `kolyaraketa/rElectric-data` with **Actions read and write** and **Metadata read-only**. Select **Save script properties**. Leave `SCHEDULER_TRIGGER_UID` unset on a new installation. The installer manages it. [Script Properties](https://developers.google.com/apps-script/guides/properties#manage_script_properties_manually) · [GitHub token permissions](https://docs.github.com/en/rest/actions/workflows?apiVersion=2026-03-10#create-a-workflow-dispatch-event)
+3. In **Editor**, select `verifyScheduler` and click **Run**. If prompted, select **Review permissions**, choose the owning Google account, and grant the external request and trigger management permissions when prompted. This read-only check logs `GitHub workflow is active.` Confirm **Triggers** is empty before activation. Run `node --test test/scheduler.test.js` locally to check the dispatch and trigger behavior with mocked services. [Apps Script authorization](https://developers.google.com/apps-script/guides/services/authorization)
+
+### Switch schedulers
+
+1. After cutover is authorized, land the release on `main` and confirm `prepare.yml` has no native cron. Check for delayed native schedule runs and wait for all pending, queued, and running native runs to finish or reach terminal cancellation. Keep `ENABLE_DATA_PUBLICATION` unset or false. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+2. In the editor, run `installScheduler` from the owning Google account. Grant trigger management permission if prompted. Confirm one five-minute `dispatchScheduledRun` trigger in **Triggers**. After an actual trigger execution, match the logged workflow run ID in **Executions** to the `workflow_dispatch` run on `main` in GitHub Actions and confirm its publication job was skipped. Keep publication disabled until this check passes and publication is separately authorized. If a dispatch response is ambiguous, check GitHub Actions before retrying. If **Executions** reports an unsafe numeric trigger ID, uninstall the scheduler and use the native restoration steps.
+
+### Replace a trigger
+
+Run `uninstallScheduler` from the owning account and confirm the old trigger is gone in **Triggers**. Before running `installScheduler` again, wait for all pending and running scheduler executions to finish, reconcile ambiguous dispatches, and wait for the old trigger's GitHub runs to finish or reach terminal cancellation. If the old trigger was deleted in the Google UI, clear `SCHEDULER_TRIGGER_UID` only after this drain, then install again.
+
+### Restore native scheduling
+
+Uninstall and drain the Apps Script trigger as described above. On `main`, restore `on.schedule` with `3-58/5 * * * *` and restore the `github.event_name == 'schedule'` alternative in the publication job's event condition. Both handoffs preserve manual dispatch.
 
 ## Operations and recovery
 
