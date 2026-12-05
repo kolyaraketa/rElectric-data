@@ -1,6 +1,6 @@
 import { classify, DISTRICTS } from './emergency.js';
 import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
-import { IMAGE_MANIFEST, advanceImageDays, imageManifest, recoverImageDays } from './schedule-images.js';
+import { AGGREGATE_MANIFEST, IMAGE_MANIFEST, advanceImageDays, aggregateManifest, imageManifest, recoverImageDays } from './schedule-images.js';
 import { isoMillis } from './time.js';
 
 export const REGION = 'kyiv-region';
@@ -171,7 +171,7 @@ export function advance(previous, observations, now, timerHorizon = now) {
     const before = state.schedule;
     changed = observe(state, row, state.logicalAt) || changed;
     if (before !== state.schedule) {
-      imageDays = advanceImageDays(imageDays ?? previous.images?.days ?? recoverImageDays(previous), before, state.schedule);
+      imageDays = advanceImageDays(imageDays ?? recoverImageDays(previous), before, state.schedule);
       previousSchedule = before;
     }
     state.cursor = row.revision;
@@ -204,6 +204,7 @@ export function render(state) {
       firstPreviousDigest: state.firstPreviousDigest, lastDigest: state.lastDigest, events: state.events },
   };
   if (state.images) files[IMAGE_MANIFEST] = imageManifest(state.images);
+  if (state.images?.groupDays) files[AGGREGATE_MANIFEST] = aggregateManifest(state.images, state.schedule.dates);
   const { hash: scheduleHash, dates, any, source, groups } = state.schedule ?? {};
   for (const group of GROUPS) {
     files[`v1/groups/${group}.json`] = { ...header, timezone: 'Europe/Kyiv',

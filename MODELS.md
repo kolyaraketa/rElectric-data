@@ -14,6 +14,9 @@ After a verified upstream history rewrite, the publisher replays regional observ
 | `v1/images/GPV6.2.json` | Accepted upstream `revision`, regional `scheduleHash`, regional `previousRevision`, per-date `comparisons`, renderer fingerprint, and PNG paths and Git blob IDs |
 | `v1/images/GPV6.2.png` | Plain GPV 6.2 chart |
 | `v1/images/GPV6.2-changes.png` | GPV 6.2 chart with confirmed changes from the latest material update to each Kyiv date |
+| `v1/images/gpv-all.json` | Aggregate provenance, with `comparisons[group][date]` and a Kyiv date, path and Git blob ID for each variant |
+| `v1/images/gpv-all-today.png`, `v1/images/gpv-all-today-changes.png` | Plain and change charts for all twelve groups on `schedule.dates[0]` |
+| `v1/images/gpv-all-tomorrow.png`, `v1/images/gpv-all-tomorrow-changes.png` | Plain and change charts for all twelve groups on `schedule.dates[1]` |
 
 ## Schedule
 
@@ -31,9 +34,9 @@ The standalone PNG model projects each accepted group and Kyiv date into 48 orde
 
 `prepareScheduleChart(schedule, { previous, group, date })` defaults to GPV 6.2 and its available dated rows. Pass a different GPV group or use `group: null` with a Kyiv date for the all-groups matrix. Its rows carry parallel slot and change arrays. Changes compare the same group, date, and half-hour across accepted schedules. On to off is `added` and off to on is `cancelled`. Unchanged, unknown, and missing comparisons yield no overlay. `renderSchedulePng(chart)` consumes this projection.
 
-Publication includes the GPV 6.2 manifest and both PNG paths once a schedule is accepted. Read them at the same pinned commit as the snapshot and match the manifest revision and hash to the accepted schedule. In `comparisons[date]`, `revision` is the latest accepted revision that changed that date's display inputs and `previousRevision` identifies its comparison baseline. Polls, changes to other dates, and midnight rollover keep a date's comparison until its own display inputs change. Catch-up applies each accepted revision in order. A date with no known baseline has no highlight. Identical images can share a Git blob.
+Publication includes both manifests and all six PNG paths once a schedule is accepted. Read them at the same pinned commit as the snapshot and match the manifest revision and hash to the accepted schedule. Each comparison records the latest accepted revision that changed that group's display inputs on that date and the preceding material revision as `previousRevision`. Polls and updates to other groups or dates retain the comparison. When an accepted schedule rolls forward, tomorrow's comparison follows its Kyiv date into the today chart. The filenames follow the accepted schedule's dates during upstream silence. Catch-up applies each accepted revision in order. A date with no known baseline has no highlight. A missing aggregate date displays a dated unavailable chart, and a missing group on a supplied date displays an unavailable row. Identical images can share a Git blob.
 
-The checkpoint keeps the two active dates' comparison inputs, render input hashes, and PNG blob IDs. Legacy checkpoints rebuild comparisons from available retained history and saved prior inputs. The publisher checks every chunk CRC and decodes new PNGs. It reuses content-verified blobs for identical inputs. After a successful fetch, it can repair missing or damaged PNGs in the next atomic generation if both refs agree and the checkpoint and JSON tree validate. Renderer updates and image repairs can add a generation without creating an event. A fetch, validation, or render failure leaves both refs at the prior generation.
+The checkpoint keeps each group's comparison inputs for the two active dates, render input hashes, and PNG blob IDs. Legacy checkpoints retain saved GPV 6.2 comparisons and reconstruct other groups from available retained schedule history. The publisher checks every chunk CRC and decodes new PNGs. It reuses content-verified blobs for identical inputs. After a successful fetch, it can repair missing or damaged PNGs in the next atomic generation if both refs agree and the checkpoint and JSON tree validate. Adding the aggregate charts, renderer updates, and image repairs can add a generation without creating an event. A fetch, validation, or render failure leaves both refs at the prior generation.
 
 ## Emergency
 

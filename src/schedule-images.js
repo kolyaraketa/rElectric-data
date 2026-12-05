@@ -4,13 +4,26 @@ import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { crc32, inflateSync } from 'node:zlib';
 import { prepareScheduleChart } from './schedule-chart.js';
-import { hash } from './schedule.js';
+import { GROUPS, hash } from './schedule.js';
 import { isoMillis } from './time.js';
 
 export const IMAGE_GROUP = 'GPV6.2';
 const PREFIX = `v1/images/${IMAGE_GROUP}`;
 export const IMAGE_MANIFEST = PREFIX + '.json';
-const paths = { plain: PREFIX + '.png', changes: PREFIX + '-changes.png' };
+const AGGREGATE_PREFIX = 'v1/images/gpv-all';
+export const AGGREGATE_MANIFEST = AGGREGATE_PREFIX + '.json';
+const groupVariants = [
+  ['plain', PREFIX + '.png', false],
+  ['changes', PREFIX + '-changes.png', true],
+];
+const aggregateVariants = [
+  ['today', AGGREGATE_PREFIX + '-today.png', false, 0],
+  ['todayChanges', AGGREGATE_PREFIX + '-today-changes.png', true, 0],
+  ['tomorrow', AGGREGATE_PREFIX + '-tomorrow.png', false, 1],
+  ['tomorrowChanges', AGGREGATE_PREFIX + '-tomorrow-changes.png', true, 1],
+];
+const allVariants = [...groupVariants, ...aggregateVariants];
+const variants = images => Object.hasOwn(images, 'groupDays') ? allVariants : groupVariants;
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 const end = Buffer.from('0000000049454e44ae426082', 'hex');
 const require = createRequire(import.meta.url);
@@ -25,7 +38,8 @@ export function validSchedulePng(bytes) {
   const width = bytes.readUInt32BE(16);
   const height = bytes.readUInt32BE(20);
   const pixels = width * height;
-  if (!pixels || pixels > 1_000_000) return false;
+  // A 12-row matrix can show both the change and unknown legends.
+  if (!pixels || pixels > 1325 * 1094) return false;
   const chunks = [];
   const last = bytes.length - end.length;
   let offset = 8;
@@ -53,15 +67,25 @@ export function validSchedulePng(bytes) {
 }
 
 export function imageEntries(images) {
-  return images ? Object.entries(paths).map(([variant, path]) => [path, images[variant]]) : [];
+  return images ? variants(images).map(([variant, path]) => [path, images[variant]]) : [];
 }
 
+const comparisons = days => Object.fromEntries(Object.entries(days).map(([date, entry]) =>
+  [date, { revision: entry.revision, previousRevision: entry.prior?.revision ?? null }]));
+
 export function imageManifest(images) {
-  const { revision, scheduleHash, renderer, days, prior, plain, changes } = images;
+  const { revision, scheduleHash, renderer, days, prior } = images;
   return { group: IMAGE_GROUP, revision, scheduleHash, renderer, previousRevision: days ? images.previousRevision : prior?.revision ?? null,
-    plain: { path: paths.plain, blob: plain.blob }, changes: { path: paths.changes, blob: changes.blob },
-    ...(days && { comparisons: Object.fromEntries(Object.entries(days).map(([date, entry]) =>
-      [date, { revision: entry.revision, previousRevision: entry.prior?.revision ?? null }])) }) };
+    ...Object.fromEntries(groupVariants.map(([variant, path]) => [variant, { path, blob: images[variant].blob }])),
+    ...(days && { comparisons: comparisons(days) }) };
+}
+
+export function aggregateManifest(images, dates) {
+  const { revision, scheduleHash, renderer, previousRevision } = images;
+  return { revision, scheduleHash, renderer, previousRevision,
+    comparisons: Object.fromEntries(GROUPS.map(group => [group, comparisons(daysForGroup(images, group))])),
+    ...Object.fromEntries(aggregateVariants.map(([variant, path, , index]) =>
+      [variant, { date: dates[index], path, blob: images[variant].blob }])) };
 }
 
 let fingerprint;
@@ -89,26 +113,32 @@ export function retainedImagePrior(state) {
   return event ? compactPrior(JSON.parse(state.payloads[event.payload])) : null;
 }
 
-export function imageDay(schedule, date) {
+export function imageDay(schedule, group, date) {
   const index = schedule?.dates.indexOf(date) ?? -1;
   if (index < 0) return null;
-  const { intervals, complete } = schedule.groups[IMAGE_GROUP];
+  const { intervals, complete } = schedule.groups[group];
   return { intervals: intervals[index], complete: complete[index] };
 }
 
-export function advanceImageDays(days, before, schedule, revision = schedule.source.revision) {
+const daysForGroup = (images, group) => group === IMAGE_GROUP ? images.days : images.groupDays[group];
+
+function advanceGroupDays(group, days, before, schedule, revision = schedule.source.revision) {
   return Object.fromEntries(schedule.dates.map(date => {
-    const prior = imageDay(before, date);
-    const saved = days[date];
-    if (saved && isDeepStrictEqual(prior, imageDay(schedule, date))) return [date, saved];
+    const prior = imageDay(before, group, date);
+    const saved = days?.[date];
+    if (saved && isDeepStrictEqual(prior, imageDay(schedule, group, date))) return [date, saved];
     return [date, { revision, prior: prior && { revision: saved ? saved.revision : before.source.revision, ...prior } }];
   }));
 }
 
-export function imageDaysFromHistory(schedules, clipped = false, before = null) {
-  let days = before ? advanceImageDays({}, null, before) : {};
+export function advanceImageDays(days, before, schedule) {
+  return Object.fromEntries(GROUPS.map(group => [group, advanceGroupDays(group, days[group], before, schedule)]));
+}
+
+export function imageDaysFromHistory(group, schedules, clipped = false, before = null) {
+  let days = before ? advanceGroupDays(group, null, null, before) : {};
   for (const schedule of schedules) {
-    days = advanceImageDays(days, before, schedule, clipped ? null : schedule.source.revision);
+    days = advanceGroupDays(group, days, before, schedule, clipped ? null : schedule.source.revision);
     before = schedule;
     clipped = false;
   }
@@ -117,36 +147,42 @@ export function imageDaysFromHistory(schedules, clipped = false, before = null) 
 
 export function recoverImageDays(state) {
   if (!state.schedule) return {};
+  if (state.images?.groupDays) return { [IMAGE_GROUP]: state.images.days, ...state.images.groupDays };
   const schedules = state.events.filter(event => event.type === 'schedule')
     .map(event => JSON.parse(state.payloads[event.payload]));
   const prior = state.images?.prior;
   const before = schedules.length < 2 && prior
     ? { dates: prior.dates, source: { revision: prior.revision }, groups: { [IMAGE_GROUP]: prior } } : null;
-  return imageDaysFromHistory(schedules.length ? schedules : [state.schedule], false, before);
+  const history = schedules.length ? schedules : [state.schedule];
+  return Object.fromEntries(GROUPS.map(group => [group, group === IMAGE_GROUP
+    ? state.images?.days ?? imageDaysFromHistory(group, history, false, before)
+    : imageDaysFromHistory(group, history)]));
 }
 
-function imageInput(schedule, images, variant) {
+function imageInput(schedule, images, compare, index) {
+  const group = index === undefined ? IMAGE_GROUP : null;
   let previous = null;
-  if (variant === 'changes') {
+  if (compare) {
     const { days, prior } = images;
     if (days) {
-      const baselines = schedule.dates.map(date => days[date].prior);
-      previous = { dates: schedule.dates, groups: { [IMAGE_GROUP]: {
-        intervals: baselines.map(day => day?.intervals ?? null),
-        complete: baselines.map(day => day?.complete ?? false),
-      } } };
+      const groups = Object.fromEntries((group ? [group] : GROUPS).map(key => {
+        const baselines = schedule.dates.map(date => daysForGroup(images, key)[date].prior);
+        return [key, { intervals: baselines.map(day => day?.intervals ?? null),
+          complete: baselines.map(day => day?.complete ?? false) }];
+      }));
+      previous = { dates: schedule.dates, groups };
     } else if (prior) {
       previous = { dates: prior.dates, groups: { [IMAGE_GROUP]: prior } };
     }
   }
-  const chart = prepareScheduleChart(schedule, { group: IMAGE_GROUP, previous });
+  const chart = prepareScheduleChart(schedule, { group, date: schedule.dates[index], previous });
   return { chart, key: hash(JSON.stringify([images.renderer, chart])) };
 }
 
 export function validImageInputs(schedule, images) {
   // An older renderer's keys remain readable so the next generation can replace them.
-  return images.renderer !== rendererFingerprint() || Object.keys(paths).every(variant =>
-    imageInput(schedule, images, variant).key === images[variant].key);
+  return images.renderer !== rendererFingerprint() || variants(images).every(([variant, , compare, index]) =>
+    imageInput(schedule, images, compare, index).key === images[variant].key);
 }
 
 export async function withScheduleImages(result, at, { renderer, render, damagedImages } = {}) {
@@ -156,23 +192,21 @@ export async function withScheduleImages(result, at, { renderer, render, damaged
   const { hash: scheduleHash, source: { revision } } = state.schedule;
   renderer ??= rendererFingerprint();
   const cached = state.images ?? result.previousImages;
-  if (cached?.days && !damagedImages?.size && cached.renderer === renderer
+  if (cached?.groupDays && !damagedImages?.size && cached.renderer === renderer
     && cached.revision === revision && cached.scheduleHash === scheduleHash) {
     return { ...result, pngs };
   }
 
   const previousRevision = previousSchedule !== undefined ? previousSchedule?.source.revision ?? null
     : cached?.days ? cached.previousRevision : cached?.prior?.revision ?? retainedImagePrior(state)?.revision ?? null;
-  const days = result.imageDays ?? cached?.days ?? recoverImageDays(state);
-  const images = { renderer, revision, scheduleHash, previousRevision, days };
+  const { [IMAGE_GROUP]: days, ...groupDays } = result.imageDays ?? recoverImageDays(state);
+  const images = { renderer, revision, scheduleHash, previousRevision, days, groupDays };
   const reuse = new Map();
-  if (cached?.days) {
-    for (const [, { key, blob }] of imageEntries(cached)) {
-      if (!damagedImages?.has(blob)) reuse.set(key, blob);
-    }
+  for (const [, { key, blob }] of imageEntries(cached)) {
+    if (!damagedImages?.has(blob)) reuse.set(key, blob);
   }
-  for (const variant of Object.keys(paths)) {
-    const { chart, key } = imageInput(state.schedule, images, variant);
+  for (const [variant, , compare, index] of allVariants) {
+    const { chart, key } = imageInput(state.schedule, images, compare, index);
     let blob = reuse.get(key);
     if (!blob) {
       render ??= (await import('./schedule-png.js')).renderSchedulePng;

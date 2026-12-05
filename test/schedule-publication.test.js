@@ -8,36 +8,42 @@ import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { DATA_REF, GUARD_REF, publish, readPublication } from '../src/git.js';
-import { validSchedulePng, withScheduleImages } from '../src/schedule-images.js';
+import { imageEntries, validSchedulePng, withScheduleImages } from '../src/schedule-images.js';
 import { advance, emptyState, render } from '../src/state.js';
 
 const plain = 'v1/images/GPV6.2.png';
 const changes = 'v1/images/GPV6.2-changes.png';
 const manifest = 'v1/images/GPV6.2.json';
+const matrixManifest = 'v1/images/gpv-all.json';
+const matrixPaths = ['today', 'today-changes', 'tomorrow', 'tomorrow-changes'].map(name => `v1/images/gpv-all-${name}.png`);
 const originalDay = Date.parse('2026-12-03T22:00:00Z') / 1000;
 const midnight = (originalDay + 86_400) * 1000;
 const when = originalDay * 1000 + 3600_000;
 const full = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [i + 1, 'yes']));
 
-function observation(id, ms, { day = originalDay, today = {}, tomorrow, other = {} } = {}) {
+function observation(id, ms, { day = originalDay, today = {}, tomorrow, other = {}, tomorrowOther, stable = {} } = {}) {
   const at = new Date(ms).toISOString();
   const localDay = day === originalDay ? '04' : '05';
   return { revision: id.repeat(40), blob: id.repeat(40), at, json: {
     regionId: 'kyiv-region', lastUpdated: at, lastUpdateStatus: { status: 'parsed', ok: true, code: 200, at },
     meta: { schemaVersion: '1.0.0' },
     fact: { today: day, update: `${localDay}.12.2026 00:00`, data: {
-      [day]: { 'GPV6.2': { ...full, ...today }, 'GPV1.1': { ...full, ...other } },
-      ...(tomorrow && { [day + 86_400]: { 'GPV6.2': { ...full, ...tomorrow } } }),
+      [day]: { 'GPV6.2': { ...full, ...today }, 'GPV2.1': { ...full, ...stable },
+        ...(other && { 'GPV1.1': { ...full, ...other } }) },
+      ...((tomorrow || tomorrowOther) && { [day + 86_400]: {
+        ...(tomorrow && { 'GPV6.2': { ...full, ...tomorrow } }),
+        ...(tomorrowOther && { 'GPV1.1': { ...full, ...tomorrowOther } }),
+      } }),
     } },
   } };
 }
 
 const prepare = (state, rows, at, options) => withScheduleImages(advance(state, rows, at), at, options);
 
-test('reuses both blobs on a duplicate, heartbeat, and regional-only change with identical display metadata', async () => {
+test('reuses unchanged variants on a duplicate, heartbeat, and one group’s update', async () => {
   const first = observation('a', when);
   const initial = await prepare(emptyState(), [first], when);
-  assert.equal(initial.pngs.size, 1);
+  assert.equal(initial.pngs.size, 3);
   assert.equal(initial.state.images.plain.blob, initial.state.images.changes.blob);
   const noRender = { render: () => assert.fail('unchanged chart was rendered') };
   const duplicate = await prepare(initial.state, [first], when, noRender);
@@ -47,10 +53,53 @@ test('reuses both blobs on a duplicate, heartbeat, and regional-only change with
   assert.equal(heartbeat.changed, true);
   assert.equal(heartbeat.pngs.size, 0);
   const other = observation('b', when + 1000, { other: { 3: 'no' } });
-  const revised = await prepare(initial.state, [other], when + 1000, noRender);
-  assert.equal(revised.pngs.size, 0);
+  const revised = await prepare(initial.state, [other], when + 1000);
+  assert.equal(revised.pngs.size, 2);
   assert.equal(revised.state.images.revision, other.revision);
   assert.equal(revised.state.images.plain.blob, initial.state.images.plain.blob);
+  const before = new Map(imageEntries(initial.state.images));
+  const after = new Map(imageEntries(revised.state.images));
+  assert.deepEqual([...after.keys()], [plain, changes, ...matrixPaths]);
+  for (const path of [plain, changes, ...matrixPaths.slice(2)]) assert.deepEqual(after.get(path), before.get(path));
+});
+
+test('compares independently by group and date through withdrawal, catch-up, and midnight', async () => {
+  const old = observation('a', when, { tomorrowOther: { 1: 'first' } });
+  const first = observation('b', when + 1, { other: { 1: 'first' }, tomorrowOther: { 1: 'second' } });
+  const elsewhere = observation('c', when + 2, {
+    other: { 1: 'first' }, stable: { 2: 'no' }, tomorrowOther: { 1: 'second' },
+  });
+  const rolled = observation('d', midnight, { day: originalDay + 86_400, other: { 1: 'second' } });
+  const withdrawn = observation('e', midnight + 1, { day: originalDay + 86_400, other: null });
+  const restored = observation('f', midnight + 2, { day: originalDay + 86_400, other: {} });
+  const { renderSchedulePng } = await import('../src/schedule-png.js');
+  const charts = [];
+  const record = { render: chart => { if (chart.group === null) charts.push(chart); return renderSchedulePng(chart); } };
+  const next = await prepare(emptyState(), [old, first, elsewhere], when + 2, record);
+  const highlighted = charts.find(chart => chart.title.includes('4 грудня') && chart.rows[2].changes.includes('added'));
+  assert.deepEqual(highlighted.rows[0].changes.slice(0, 2), ['added', null]);
+  const provenance = JSON.parse(render(next.state)[matrixManifest]);
+  assert.deepEqual(provenance.comparisons['GPV1.1']['2026-12-04'], { revision: first.revision, previousRevision: old.revision });
+  assert.deepEqual(provenance.comparisons['GPV2.1']['2026-12-04'], { revision: elsewhere.revision, previousRevision: old.revision });
+
+  charts.length = 0;
+  const rollover = await prepare(JSON.parse(JSON.stringify(next.state)), [rolled], midnight, record);
+  const carried = charts.find(chart => chart.title.includes('5 грудня') && chart.rows[0].changes.includes('cancelled'));
+  assert.deepEqual(carried.rows[0].changes.slice(0, 2), ['cancelled', 'added']);
+  const unavailable = charts.find(chart => chart.title.includes('6 грудня'));
+  assert.deepEqual(unavailable.rows, [{ label: null, slots: null, changes: [] }]);
+  assert.deepEqual(rollover.state.images, (await prepare(emptyState(), [old, first, elsewhere, rolled], midnight)).state.images);
+  const corrupted = structuredClone(rollover.state);
+  corrupted.images.groupDays['GPV1.1']['2026-12-05'].prior.intervals = [];
+  assert.throws(() => validateCheckpoint(corrupted), /Invalid publication checkpoint/);
+  validateCheckpoint(rollover.state);
+
+  charts.length = 0;
+  const missing = await prepare(rollover.state, [withdrawn], midnight + 1, record);
+  assert.deepEqual(charts[0].rows[0], { label: 'Група 1.1', slots: null, changes: [] });
+  const returned = await prepare(missing.state, [restored], midnight + 2);
+  const entries = new Map(imageEntries(returned.state.images));
+  assert.deepEqual(entries.get(matrixPaths[0]), entries.get(matrixPaths[1]));
 });
 
 test('uses the immediately preceding accepted revision across catch-up and midnight rollover', async () => {
@@ -64,7 +113,7 @@ test('uses the immediately preceding accepted revision across catch-up and midni
   const charts = [];
   const { renderSchedulePng } = await import('../src/schedule-png.js');
   const revised = await prepare(initial.state, [intermediate, rolled], midnight, {
-    render: chart => { charts.push(chart); return renderSchedulePng(chart); },
+    render: chart => { if (chart.group !== null) charts.push(chart); return renderSchedulePng(chart); },
   });
   assert.equal(revised.state.images.days['2026-12-05'].prior.revision, intermediate.revision);
   assert.equal(revised.state.images.revision, rolled.revision);
@@ -99,7 +148,7 @@ test('retains each date’s highlights through another date’s change, polling,
   });
   assert.equal(unchanged.state.images.changes.blob, highlighted.state.images.changes.blob);
   let chart;
-  const record = { render: model => { chart = model; return renderSchedulePng(model); } };
+  const record = { render: model => { if (model.group !== null) chart = model; return renderSchedulePng(model); } };
   const next = await prepare(highlighted.state, [elsewhere], when + 2000, record);
   assert.deepEqual(chart.rows.map(row => row.changes.slice(0, 4)),
     [['added', null, null, null], [null, null, 'cancelled', 'added']]);
@@ -114,17 +163,16 @@ test('retains each date’s highlights through another date’s change, polling,
 
 test('carries the date baseline after its source revisions leave the retained event ring', async () => {
   const old = observation('a', when);
-  const first = observation('b', when + 1, { today: { 1: 'first' } });
+  const first = observation('b', when + 1, { today: { 1: 'first' }, stable: { 1: 'first' } });
   const highlighted = await prepare(emptyState(), [old, first], when + 1);
   const updates = Array.from({ length: 130 }, (_, i) => ({
-    ...observation('c', when + 2 + i, { today: { 1: 'first' }, other: { 3: i % 2 ? 'yes' : 'no' } }),
+    ...observation('c', when + 2 + i, { today: { 1: 'first' }, stable: { 1: 'first' }, other: { 3: i % 2 ? 'yes' : 'no' } }),
     revision: (i + 1).toString(16).padStart(40, '0'),
   }));
-  const next = await prepare(highlighted.state, updates, when + 200, {
-    render: () => assert.fail('retired baseline changed cached images'),
-  });
+  const next = await prepare(highlighted.state, updates, when + 200);
   assert.equal(next.state.events.some(event => event.revision === first.revision), false);
   assert.deepEqual(next.state.images.days, highlighted.state.images.days);
+  assert.deepEqual(next.state.images.groupDays['GPV2.1'], highlighted.state.images.groupDays['GPV2.1']);
   assert.equal(next.state.images.changes.blob, highlighted.state.images.changes.blob);
   validateCheckpoint(JSON.parse(JSON.stringify(next.state)));
 });
@@ -214,12 +262,16 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
   const legacyResult = await prepare(legacy, [], when);
   assert.equal(legacyResult.state.generation, legacy.generation + 1);
   const initial = await prepare(emptyState(), [first], when);
-  const legacyImages = { ...initial.state.images, prior: null };
+  const { groupDays, today, todayChanges, tomorrow, tomorrowChanges, ...legacyImages } = initial.state.images;
+  legacyImages.prior = null;
   delete legacyImages.days;
   delete legacyImages.previousRevision;
   publish(dir, '', { ...initial.state, images: legacyImages }, initial.pngs);
   const oldPublication = readPublication(dir);
   const start = await prepare(oldPublication.state, [], when);
+  assert.equal(start.pngs.size, 2);
+  assert.deepEqual(start.state.images.plain, legacyImages.plain);
+  assert.deepEqual(start.state.images.changes, legacyImages.changes);
   const base = publish(dir, oldPublication.base, start.state, start.pngs);
   assert.deepEqual(start.state.events, oldPublication.state.events);
   const second = observation('b', when + 60_000, { today: { 1: 'first' } });
@@ -244,7 +296,7 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
     assert.equal(git('--git-dir=remote.git', 'rev-parse', ref).toString().trim(), next);
   }
   const paths = git('ls-tree', '--name-only', '-r', next, 'v1/images').toString().trim().split('\n');
-  assert.deepEqual(paths, [changes, manifest, plain]);
+  assert.deepEqual(paths, [changes, manifest, plain, matrixManifest, ...matrixPaths].sort());
   const provenance = JSON.parse(git('show', `${next}:${manifest}`));
   const snapshot = JSON.parse(git('show', `${next}:v1/snapshot.json`));
   assert.equal(provenance.revision, snapshot.schedule.source.revision);
@@ -252,6 +304,13 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
   assert.deepEqual(git('show', `${next}:${plain}`), candidate.pngs.get(provenance.plain.blob));
   assert.deepEqual(git('show', `${next}:${changes}`), candidate.pngs.get(provenance.changes.blob));
   assert.equal(render(candidate.state)[manifest], git('show', `${next}:${manifest}`).toString());
+  const aggregate = JSON.parse(git('show', `${next}:${matrixManifest}`));
+  assert.equal(aggregate.revision, snapshot.schedule.source.revision);
+  assert.equal(aggregate.scheduleHash, snapshot.schedule.hash);
+  for (const [path, { blob }] of imageEntries(candidate.state.images).slice(2)) {
+    assert.equal(git('rev-parse', `${next}:${path}`).toString().trim(), blob);
+    assert.ok(validSchedulePng(git('show', `${next}:${path}`)));
+  }
   assert.deepEqual(readPublication(dir).state, candidate.state);
   const heartbeat = await prepare(candidate.state, [], when + 3_600_000 + 60_000);
   const latest = publish(dir, next, heartbeat.state, heartbeat.pngs);
@@ -288,17 +347,18 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
   assert.equal(git('rev-parse', `${healed}:${changes}`).toString().trim(), provenance.changes.blob);
 
   git('--git-dir=remote.git', 'read-tree', healed);
-  git('--git-dir=remote.git', '--work-tree=.', 'update-index', '--force-remove', plain);
+  const missingMatrix = new Map(imageEntries(candidate.state.images)).get(matrixPaths[0]).blob;
+  git('--git-dir=remote.git', '--work-tree=.', 'update-index', '--force-remove', matrixPaths[0]);
   const missingTree = git('--git-dir=remote.git', 'write-tree').toString().trim();
   const missingCommit = git('--git-dir=remote.git', '-c', 'user.name=Tester', '-c', 'user.email=tester@example.invalid',
     'commit-tree', missingTree, '-m', 'Missing PNG').toString().trim();
   for (const ref of [DATA_REF, GUARD_REF]) git('--git-dir=remote.git', 'update-ref', ref, missingCommit, healed);
   const missing = readPublication(dir);
-  assert.deepEqual(missing.damagedImages, new Set([provenance.plain.blob]));
+  assert.deepEqual(missing.damagedImages, new Set([missingMatrix]));
   const filled = await prepare(missing.state, [], recoveryAt, { damagedImages: missing.damagedImages });
   const restored = publish(dir, missingCommit, filled.state, filled.pngs);
   assert.equal(readPublication(dir).damagedImages.size, 0);
-  assert.equal(git('rev-parse', `${restored}:${plain}`).toString().trim(), provenance.plain.blob);
+  assert.equal(git('rev-parse', `${restored}:${matrixPaths[0]}`).toString().trim(), missingMatrix);
 
   git('--git-dir=remote.git', 'update-index', '--cacheinfo', '100644', provenance.plain.blob, 'v1/snapshot.json');
   const brokenJsonTree = git('--git-dir=remote.git', 'write-tree').toString().trim();

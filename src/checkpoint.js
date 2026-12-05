@@ -70,43 +70,56 @@ function validSchedule(schedule) {
 
 function validImageDays(state, schedules) {
   const { images, schedule } = state;
-  if (!images.days || typeof images.days !== 'object' || Object.keys(images.days).length !== schedule.dates.length
-    || (images.previousRevision !== null && (!oid(images.previousRevision) || images.previousRevision === images.revision))
+  if ((images.previousRevision !== null && (!oid(images.previousRevision) || images.previousRevision === images.revision))
     || (schedules.length > 1 && images.previousRevision !== schedules.at(-2).source.revision)) return false;
-  const reconstructed = imageDaysFromHistory(schedules, state.events[0]?.id > 1);
   const sources = new Map(schedules.map((item, index) => [item.source.revision, { item, index }]));
-  return schedule.dates.every(date => {
-    const saved = images.days[date];
-    if (!oid(saved?.revision)) return false;
-    const { prior } = saved;
-    const current = imageDay(schedule, date);
-    if (prior !== null) {
-      if (!oid(prior?.revision) || prior.revision === saved.revision || typeof prior.complete !== 'boolean') return false;
-      slotsFor({ dates: [date], groups: { [IMAGE_GROUP]: {
-        intervals: [prior.intervals], complete: [prior.complete],
-      } } }, IMAGE_GROUP, 0);
-      if (isDeepStrictEqual(current, { intervals: prior.intervals, complete: prior.complete })) return false;
-    }
-    const expected = reconstructed[date];
-    if (expected?.revision && (expected.revision !== saved.revision || (expected.prior?.revision === null
-      ? !prior || !isDeepStrictEqual(expected.prior, { ...prior, revision: null })
-      : !isDeepStrictEqual(expected.prior, prior)))) return false;
-    const source = sources.get(saved.revision);
-    const baseline = sources.get(prior?.revision);
-    return (!source || isDeepStrictEqual(imageDay(source.item, date), current))
-      && (!baseline || (source && baseline.index < source.index
-        && isDeepStrictEqual(imageDay(baseline.item, date), { intervals: prior.intervals, complete: prior.complete })));
-  });
+
+  function validGroup(group, days) {
+    if (!days || typeof days !== 'object' || Object.keys(days).length !== schedule.dates.length) return false;
+    const reconstructed = imageDaysFromHistory(group, schedules, state.events[0]?.id > 1);
+    return schedule.dates.every(date => {
+      const saved = days[date];
+      if (!oid(saved?.revision)) return false;
+      const { prior } = saved;
+      const current = imageDay(schedule, group, date);
+      if (prior !== null) {
+        if (!oid(prior?.revision) || prior.revision === saved.revision || typeof prior.complete !== 'boolean') return false;
+        slotsFor({ dates: [date], groups: { [group]: {
+          intervals: [prior.intervals], complete: [prior.complete],
+        } } }, group, 0);
+        if (isDeepStrictEqual(current, { intervals: prior.intervals, complete: prior.complete })) return false;
+      }
+      const expected = reconstructed[date];
+      if (expected?.revision && (expected.revision !== saved.revision || (expected.prior?.revision === null
+        ? !prior || !isDeepStrictEqual(expected.prior, { ...prior, revision: null })
+        : !isDeepStrictEqual(expected.prior, prior)))) return false;
+      const source = sources.get(saved.revision);
+      const baseline = sources.get(prior?.revision);
+      return (!source || isDeepStrictEqual(imageDay(source.item, group, date), current))
+        && (!baseline || (source && baseline.index < source.index
+          && isDeepStrictEqual(imageDay(baseline.item, group, date), { intervals: prior.intervals, complete: prior.complete })));
+    });
+  }
+
+  if (!validGroup(IMAGE_GROUP, images.days)) return false;
+  if (!Object.hasOwn(images, 'groupDays')) return true;
+  const { groupDays } = images;
+  return groupDays && typeof groupDays === 'object' && Object.keys(groupDays).length === GROUPS.length - 1
+    && GROUPS.every(group => group === IMAGE_GROUP || validGroup(group, groupDays[group]));
 }
 
 function validImages(state, schedules) {
   if (!Object.hasOwn(state, 'images')) return true;
   const images = state.images;
   if (!state.schedule || !images || !digest(images.renderer) || images.revision !== state.schedule.source.revision
-    || images.scheduleHash !== state.schedule.hash
-    || !imageEntries(images).every(([, entry]) => digest(entry?.key) && oid(entry.blob))
-    || (images.plain.key === images.changes.key && images.plain.blob !== images.changes.blob)) return false;
+    || images.scheduleHash !== state.schedule.hash) return false;
+  const blobs = new Map();
+  for (const [, entry] of imageEntries(images)) {
+    if (!digest(entry?.key) || !oid(entry.blob) || (blobs.get(entry.key) ?? entry.blob) !== entry.blob) return false;
+    blobs.set(entry.key, entry.blob);
+  }
   if (Object.hasOwn(images, 'days')) return validImageDays(state, schedules) && validImageInputs(state.schedule, images);
+  if (Object.hasOwn(images, 'groupDays')) return false;
   const { prior } = images;
   const retained = retainedImagePrior(state);
   if (retained && !isDeepStrictEqual(prior, retained)) return false;

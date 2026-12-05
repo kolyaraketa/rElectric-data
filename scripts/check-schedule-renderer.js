@@ -8,13 +8,15 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { prepareScheduleChart } from '../src/schedule-chart.js';
+import { validSchedulePng } from '../src/schedule-images.js';
 import { renderSchedulePng } from '../src/schedule-png.js';
 
 const fixturePath = name => new URL(`../test/fixtures/gpv-6-2-${name}`, import.meta.url);
 const fixture = name => readFileSync(fixturePath(name));
 const current = JSON.parse(fixture('current.json')).schedule;
 const previous = JSON.parse(fixture('previous.json')).schedule;
-const pixel = ({ data, width }, x, y) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+const pixel = ({ data, width }, x, y, channels = 3) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + channels)];
+const added = [255, 196, 196, 255];
 const changed = row => row.changes.flatMap((change, slot) => change ? [[slot * 30, change]] : []);
 
 function withDays(intervals, complete, dates = current.dates) {
@@ -106,7 +108,8 @@ test('limits red and green overlays to changed halves and retains the grid geome
   assert.deepEqual(rendered, fixture('changes.golden.png'));
   assert.deepEqual(pixel(png, 353, 235), [187, 247, 208]);
   assert.deepEqual(pixel(png, 375, 235), [255, 255, 255]);
-  assert.deepEqual(pixel(png, 398, 235), [252, 165, 165]);
+  assert.deepEqual(pixel(png, 398, 235, 4), added);
+  assert.deepEqual(pixel(png, 725, 330, 4), added);
   assert.deepEqual(pixel(png, 420, 235), [226, 227, 229]);
 
   const firstHalf = withDays([[[0, 30]], null], [true, false]);
@@ -114,7 +117,8 @@ test('limits red and green overlays to changed halves and retains the grid geome
   const flipped = prepareScheduleChart(secondHalf, { previous: firstHalf });
   assert.deepEqual(changed(flipped.rows[0]), [[0, 'cancelled'], [30, 'added']]);
   const flipPng = PNG.sync.read(renderSchedulePng(flipped));
-  assert.deepEqual([pixel(flipPng, 218, 235), pixel(flipPng, 242, 235)], [[187, 247, 208], [252, 165, 165]]);
+  assert.deepEqual(pixel(flipPng, 218, 235), [187, 247, 208]);
+  assert.deepEqual(pixel(flipPng, 242, 235, 4), added);
 });
 
 test('marks unknown halves without showing a full-hour outage symbol', () => {
@@ -144,6 +148,23 @@ test('reuses the same grid for a second date, a different group and the all-grou
     const png = PNG.sync.read(renderSchedulePng(chart));
     assert.deepEqual([png.width, png.height], [1325, height]);
   }
+});
+
+test('renders a full matrix with red and green half-hours alongside unknown cells', () => {
+  const partial = { ...current, groups: { ...current.groups, 'GPV1.1': {
+    ...current.groups['GPV1.1'], complete: [false, false],
+  } } };
+  const chart = prepareScheduleChart(partial, { group: null, previous });
+  const bytes = renderSchedulePng(chart);
+  assert.ok(validSchedulePng(bytes));
+  const png = PNG.sync.read(bytes);
+  assert.deepEqual([png.width, png.height], [1325, 1094]);
+  const y = 208 + 11 * 57 + 8;
+  assert.deepEqual([353, 375, 420].map(x => pixel(png, x, y)),
+    [[187, 247, 208], [255, 255, 255], [226, 227, 229]]);
+  assert.deepEqual(pixel(png, 398, y, 4), added);
+  assert.deepEqual(pixel(png, 725, 940, 4), added);
+  assert.deepEqual(pixel(png, 398, 216 + 57), [255, 255, 255]);
 });
 
 test('renders from snapshot files and rejects a newer baseline or an existing output', async t => {

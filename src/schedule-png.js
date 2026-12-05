@@ -22,7 +22,7 @@ const HOURS_LEFT = LEFT + LABEL;
 const palette = {
   bg: '#f6f8fb', panel: '#fff', ink: '#0e1624', muted: '#6b7785', header: '#f1f5f9',
   grid: '#e2e8f0', edge: '#cbd5e1', off: '#e2e3e5', swatchOff: '#d7dbe1', amber: '#f2b200',
-  added: '#fca5a5', cancelled: '#bbf7d0', unknown: 'url(#unknown)',
+  added: '#FFC4C4', cancelled: '#bbf7d0', unknown: 'url(#unknown)',
 };
 
 const rect = (x, y, w, h, fill, edge = '') =>
