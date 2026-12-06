@@ -182,6 +182,7 @@ export function advance(previous, observations, now, timerHorizon = now) {
   changed = publishEvidence(state, at) || changed;
   changed ||= count >= CHECKPOINT_EVERY || previous.cursor == null || at - isoMillis(previous.publishedAt) >= HEARTBEAT_MS;
   if (!changed) return { changed, state: previous };
+  delete state.imageSet;
   state.generation++;
   state.publishedAt = iso(at);
   if (previousSchedule !== undefined) {
@@ -195,6 +196,7 @@ export function render(state) {
   const header = { version: VERSION, region: REGION, streamId: state.streamId,
     generation: state.generation, publishedAt: state.publishedAt };
   const snapshot = { ...header, timezone: 'Europe/Kyiv', lastEventId: state.lastId, eventDigest: state.lastDigest,
+    ...(state.imageSet && { imageSet: state.imageSet }),
     schedule: state.schedule, scheduleVerification: state.scheduleVerification, emergency: state.emergency };
   const files = {
     'checkpoint.json': state,
@@ -203,8 +205,8 @@ export function render(state) {
     'v1/events.json': { ...header, firstId: state.events[0]?.id ?? null, lastId: state.lastId,
       firstPreviousDigest: state.firstPreviousDigest, lastDigest: state.lastDigest, events: state.events },
   };
-  if (state.images) files[IMAGE_MANIFEST] = imageManifest(state.images);
-  if (state.images?.groupDays) files[AGGREGATE_MANIFEST] = aggregateManifest(state.images, state.schedule.dates);
+  if (state.images) files[IMAGE_MANIFEST] = imageManifest(state.images, state.imageSet);
+  if (state.images?.groupDays) files[AGGREGATE_MANIFEST] = aggregateManifest(state.images, state.schedule.dates, state.imageSet);
   const { hash: scheduleHash, dates, any, source, groups } = state.schedule ?? {};
   for (const group of GROUPS) {
     files[`v1/groups/${group}.json`] = { ...header, timezone: 'Europe/Kyiv',

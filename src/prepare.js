@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { r2ImageUploader } from './image-storage.js';
 import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
@@ -46,8 +47,10 @@ if (mode === 'local' && reference && revision && output) {
     );
     const files = render(result.state);
     describe(result, head, files);
-    if (mode === 'publish' && result.changed) {
-      console.log('Published ' + publish(repo, base, result.state, result.pngs));
+    if (mode === 'publish' && (result.changed || result.state.images && !state.imageSet)) {
+      const candidate = result.changed ? result.state : { ...result.state, generation: state.generation + 1,
+        publishedAt: new Date(Math.max(state.logicalAt, Date.parse(state.publishedAt), timerHorizon)).toISOString() };
+      console.log('Published ' + publish(repo, base, candidate, result.pngs, r2ImageUploader(process.env)));
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

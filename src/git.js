@@ -1,5 +1,7 @@
+import { hash } from './schedule.js';
+import { imageObjectKey, verifyImageBytes } from './image-storage.js';
 import { randomUUID } from 'node:crypto';
-import { blobId, imageEntries, validSchedulePng } from './schedule-images.js';
+import { blobId, hasImageChecksum, imageEntries, validSchedulePng } from './schedule-images.js';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -303,7 +305,8 @@ export function readPublication(repo) {
   return { base, state, damagedImages: verifyPublicationTree(repo, base, state) };
 }
 
-export function publish(repo, base, state, pngs = new Map()) {
+export function publish(repo, base, state, pngs = new Map(), uploadImage) {
+  if (uploadImage && state.images) state = { ...state, imageSet: `${Date.parse(state.publishedAt)}/${randomUUID()}` };
   validateCheckpoint(state);
   if (state.schedule && !state.images) throw new Error('Missing schedule PNGs');
   let previous;
@@ -324,12 +327,14 @@ export function publish(repo, base, state, pngs = new Map()) {
   const images = imageEntries(state.images);
   const previousImages = imageEntries(previous?.images).map(([, image]) => image);
   const fresh = new Map();
-  for (const [, { key, blob }] of images) {
+  for (const [, image] of images) {
+    const { key, blob, size, sha256 } = image;
     if (pngs.has(blob)) {
       const bytes = pngs.get(blob);
-      if (!validSchedulePng(bytes) || blobId(bytes) !== blob) throw new Error('Invalid schedule PNG blob');
+      if (!validSchedulePng(bytes) || blobId(bytes) !== blob
+        || (hasImageChecksum(image) && (size !== bytes.length || sha256 !== hash(bytes)))) throw new Error('Invalid schedule PNG blob');
       fresh.set(blob, bytes);
-    } else if (damaged?.has(blob) || !previousImages.some(image => image.key === key && image.blob === blob)) {
+    } else if (damaged?.has(blob) || !previousImages.some(old => old.key === key && old.blob === blob && old.size === size && old.sha256 === sha256)) {
       throw new Error('Missing schedule PNG blob');
     }
   }
@@ -341,6 +346,15 @@ export function publish(repo, base, state, pngs = new Map()) {
   try {
     for (const input of fresh.values()) git(repo, ['hash-object', '-w', '--stdin'], { input });
     if (damagedBlobs(repo, new Set(fresh.keys())).size) throw new Error('Could not store schedule PNG blob');
+    if (uploadImage && state.imageSet) {
+      for (const image of new Map(images.map(([, image]) => [image.sha256, image])).values()) {
+        const bytes = fresh.get(image.blob) ?? git(repo, ['cat-file', 'blob', image.blob], { binary: true });
+        if (!fresh.has(image.blob)) verifyImageBytes(bytes, image);
+        uploadImage(imageObjectKey(state.imageSet, image.sha256), bytes, image, scratch);
+      }
+      // A publisher that outlives the protected window cannot expose swept keys.
+      if (Date.now() - Date.parse(stamp) >= 10 * 60_000) throw new Error('Schedule R2 publication window elapsed');
+    }
     const entries = Object.entries(render(state)).map(([path, input]) => {
       const blob = git(repo, ['hash-object', '-w', '--stdin'], { input });
       return `100644 ${blob}\t${path}\n`;

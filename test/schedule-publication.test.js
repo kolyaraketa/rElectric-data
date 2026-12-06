@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -61,6 +62,27 @@ test('reuses unchanged variants on a duplicate, heartbeat, and one group’s upd
   const after = new Map(imageEntries(revised.state.images));
   assert.deepEqual([...after.keys()], [plain, changes, ...matrixPaths]);
   for (const path of [plain, changes, ...matrixPaths.slice(2)]) assert.deepEqual(after.get(path), before.get(path));
+});
+
+test('adds checksums to a legacy image generation without emitting schedule news', async () => {
+  const initial = await prepare(emptyState(), [observation('a', when)], when);
+  const legacy = structuredClone(initial.state);
+  for (const [, image] of imageEntries(legacy.images)) {
+    delete image.size;
+    delete image.sha256;
+  }
+  validateCheckpoint(legacy);
+  assert.equal(JSON.parse(render(legacy)[manifest]).plain.sha256, undefined);
+  const upgraded = await prepare(legacy, [], when);
+  assert.equal(upgraded.state.generation, legacy.generation + 1);
+  assert.deepEqual(upgraded.state.events, legacy.events);
+  for (const name of [manifest, matrixManifest]) {
+    for (const ref of Object.values(JSON.parse(render(upgraded.state)[name])).filter(value => value?.blob)) {
+      const bytes = upgraded.pngs.get(ref.blob);
+      assert.equal(ref.size, bytes.length);
+      assert.equal(ref.sha256, createHash('sha256').update(bytes).digest('hex'));
+    }
+  }
 });
 
 test('compares independently by group and date through withdrawal, catch-up, and midnight', async () => {
@@ -201,6 +223,34 @@ test('checks the CRC of an ancillary PNG chunk skipped by the decoder', () => {
   assert.equal(validSchedulePng(withComment()), true);
   chunk[chunk.length - 1] ^= 1;
   assert.equal(validSchedulePng(withComment()), false);
+});
+
+test('credentialed publication checks the exact branch ref before checkout', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/prepare.yml', import.meta.url), 'utf8');
+  const job = workflow.split('\n  publish:\n')[1];
+  const condition = job.match(/^    if: >-\n((?:      [^\n]+\n)+)/m)?.[1].trim().replace(/\s+/g, ' ');
+  assert.equal(condition, [
+    "github.repository == 'kolyaraketa/rElectric-data'",
+    "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+    "vars.ENABLE_DATA_PUBLICATION == 'true'",
+    "github.event_name == 'workflow_dispatch'",
+    "inputs.publish",
+  ].join(' && '));
+
+  const firstStep = job.match(/\n    steps:\n      - ([\s\S]*?)\n      - uses: actions\/checkout@/)?.[1];
+  assert.match(firstStep, /^name: Validate the exact default-branch ref\n/);
+  const [config, script] = firstStep.split('\n        run: |\n');
+  assert.match(config, /PUBLICATION_REF: \$\{\{ github\.ref \}\}/);
+  assert.match(config, /DEFAULT_BRANCH: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.doesNotMatch(script, /\$\{\{/);
+  const validate = (ref, branch = 'main') => execFileSync('bash', ['--noprofile', '--norc', '-c', script], {
+    env: { PUBLICATION_REF: ref, DEFAULT_BRANCH: branch }, stdio: 'pipe',
+  });
+  assert.doesNotThrow(() => validate('refs/heads/main'));
+  assert.doesNotThrow(() => validate('refs/heads/Release', 'Release'));
+  for (const ref of ['refs/tags/main', 'refs/heads/Main']) {
+    assert.throws(() => validate(ref), { status: 1 });
+  }
 });
 
 test('publication installs runtime dependencies only, including its PNG decoder', () => {
@@ -366,4 +416,45 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
     'commit-tree', brokenJsonTree, '-m', 'Mismatched JSON and missing PNG').toString().trim();
   for (const ref of [DATA_REF, GUARD_REF]) git('--git-dir=remote.git', 'update-ref', ref, brokenJson, restored);
   assert.throws(() => readPublication(dir), /tree disagrees with its checkpoint/i);
+});
+
+test('both guarded refs advance only after the complete verified R2 image set', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'prepared-r2-publish-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('init', '-q', '--bare', 'remote.git');
+  git('remote', 'add', 'origin', pathToFileURL(join(dir, 'remote.git')).href);
+  const old = await prepare(emptyState(), [observation('a', when)], when);
+  const base = publish(dir, '', old.state, old.pngs);
+  const state = { ...old.state, generation: old.state.generation + 1, publishedAt: new Date().toISOString() };
+  const objects = new Map();
+  const capture = (key, bytes, { size, sha256 }) => {
+    assert.equal(readPublication(dir).base, base);
+    assert.equal(bytes.length, size);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
+    objects.set(key, { size, sha256 });
+  };
+  assert.throws(() => publish(dir, base, state, undefined, (...args) => {
+    capture(...args);
+    throw new Error('R2 readback failed');
+  }), /R2 readback failed/);
+  assert.equal(readPublication(dir).base, base);
+  const abandoned = [...objects.keys()][0];
+  objects.clear();
+  const next = publish(dir, base, state, undefined, capture);
+  assert.equal(readPublication(dir).base, next);
+  assert.equal(git('--git-dir=remote.git', 'rev-parse', GUARD_REF), next);
+  assert(!objects.has(abandoned));
+  const files = render(readPublication(dir).state);
+  const snapshot = JSON.parse(files['v1/snapshot.json']);
+  for (const file of [manifest, 'v1/images/gpv-all.json']) {
+    const images = Object.values(JSON.parse(files[file])).filter(entry => entry?.path);
+    assert.equal(images.length, file === manifest ? 2 : 4);
+    for (const { objectKey, size, sha256 } of images) {
+      assert.equal(objectKey, `schedule/v1/${snapshot.imageSet}/${sha256}.png`);
+      assert.deepEqual(objects.get(objectKey), { size, sha256 });
+    }
+  }
+  assert.equal(snapshot.lastEventId, old.state.lastId);
 });

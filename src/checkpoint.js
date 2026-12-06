@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DISTRICTS } from './emergency.js';
 import { GROUPS, hash, validScheduleUpdate } from './schedule.js';
 import { slotsFor } from './schedule-chart.js';
-import { IMAGE_GROUP, imageDay, imageDaysFromHistory, imageEntries, retainedImagePrior, validImageInputs } from './schedule-images.js';
+import { IMAGE_GROUP, hasImageChecksum, imageDay, imageDaysFromHistory, imageEntries, retainedImagePrior, validImageInputs } from './schedule-images.js';
 import { REGION, EVENT_LIMIT, ANCHOR_LIMIT, digest, eventDigest, oid, streamIdValid } from './state.js';
 import { isoMillis, nextDay } from './time.js';
 
@@ -109,13 +109,17 @@ function validImageDays(state, schedules) {
 }
 
 function validImages(state, schedules) {
-  if (!Object.hasOwn(state, 'images')) return true;
+  if (!Object.hasOwn(state, 'images')) return state.imageSet === undefined;
   const images = state.images;
   if (!state.schedule || !images || !digest(images.renderer) || images.revision !== state.schedule.source.revision
     || images.scheduleHash !== state.schedule.hash) return false;
+  if (state.imageSet !== undefined && (typeof state.imageSet !== 'string'
+    || !/^\d{13}\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(state.imageSet)
+    || Number(state.imageSet.slice(0, 13)) !== isoMillis(state.publishedAt) || !images.groupDays)) return false;
   const blobs = new Map();
   for (const [, entry] of imageEntries(images)) {
-    if (!digest(entry?.key) || !oid(entry.blob) || (blobs.get(entry.key) ?? entry.blob) !== entry.blob) return false;
+    if (!digest(entry?.key) || !oid(entry.blob) || (blobs.get(entry.key) ?? entry.blob) !== entry.blob
+      || ((state.imageSet !== undefined || entry.size !== undefined || entry.sha256 !== undefined) && !hasImageChecksum(entry))) return false;
     blobs.set(entry.key, entry.blob);
   }
   if (Object.hasOwn(images, 'days')) return validImageDays(state, schedules) && validImageInputs(state.schedule, images);

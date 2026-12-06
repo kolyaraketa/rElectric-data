@@ -1,3 +1,4 @@
+import { imageObjectKey } from './image-storage.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -29,6 +30,11 @@ const end = Buffer.from('0000000049454e44ae426082', 'hex');
 const require = createRequire(import.meta.url);
 
 export const blobId = bytes => createHash('sha1').update(`blob ${Buffer.byteLength(bytes)}\0`).update(bytes).digest('hex');
+
+export function hasImageChecksum(image) {
+  return Number.isSafeInteger(image?.size) && image.size >= 57 && image.size <= 1024 * 1024
+    && typeof image.sha256 === 'string' && /^[a-f0-9]{64}$/.test(image.sha256);
+}
 
 export function validSchedulePng(bytes) {
   if (!Buffer.isBuffer(bytes) || bytes.length < 57 || bytes.length > 1024 * 1024 || !bytes.subarray(0, 8).equals(signature)
@@ -73,19 +79,24 @@ export function imageEntries(images) {
 const comparisons = days => Object.fromEntries(Object.entries(days).map(([date, entry]) =>
   [date, { revision: entry.revision, previousRevision: entry.prior?.revision ?? null }]));
 
-export function imageManifest(images) {
+function imageReference(path, { blob, size, sha256 }, imageSet) {
+  return { path, blob, ...(size !== undefined && { size, sha256 }),
+    ...(imageSet && { objectKey: imageObjectKey(imageSet, sha256) }) };
+}
+
+export function imageManifest(images, imageSet) {
   const { revision, scheduleHash, renderer, days, prior } = images;
   return { group: IMAGE_GROUP, revision, scheduleHash, renderer, previousRevision: days ? images.previousRevision : prior?.revision ?? null,
-    ...Object.fromEntries(groupVariants.map(([variant, path]) => [variant, { path, blob: images[variant].blob }])),
+    ...Object.fromEntries(groupVariants.map(([variant, path]) => [variant, imageReference(path, images[variant], imageSet)])),
     ...(days && { comparisons: comparisons(days) }) };
 }
 
-export function aggregateManifest(images, dates) {
+export function aggregateManifest(images, dates, imageSet) {
   const { revision, scheduleHash, renderer, previousRevision } = images;
   return { revision, scheduleHash, renderer, previousRevision,
     comparisons: Object.fromEntries(GROUPS.map(group => [group, comparisons(daysForGroup(images, group))])),
     ...Object.fromEntries(aggregateVariants.map(([variant, path, , index]) =>
-      [variant, { date: dates[index], path, blob: images[variant].blob }])) };
+      [variant, { date: dates[index], ...imageReference(path, images[variant], imageSet) }])) };
 }
 
 let fingerprint;
@@ -193,7 +204,8 @@ export async function withScheduleImages(result, at, { renderer, render, damaged
   renderer ??= rendererFingerprint();
   const cached = state.images ?? result.previousImages;
   if (cached?.groupDays && !damagedImages?.size && cached.renderer === renderer
-    && cached.revision === revision && cached.scheduleHash === scheduleHash) {
+    && cached.revision === revision && cached.scheduleHash === scheduleHash
+    && imageEntries(cached).every(([, image]) => hasImageChecksum(image))) {
     return { ...result, pngs };
   }
 
@@ -202,23 +214,24 @@ export async function withScheduleImages(result, at, { renderer, render, damaged
   const { [IMAGE_GROUP]: days, ...groupDays } = result.imageDays ?? recoverImageDays(state);
   const images = { renderer, revision, scheduleHash, previousRevision, days, groupDays };
   const reuse = new Map();
-  for (const [, { key, blob }] of imageEntries(cached)) {
-    if (!damagedImages?.has(blob)) reuse.set(key, blob);
+  for (const [, image] of imageEntries(cached)) {
+    if (hasImageChecksum(image) && !damagedImages?.has(image.blob)) reuse.set(image.key, image);
   }
   for (const [variant, , compare, index] of allVariants) {
     const { chart, key } = imageInput(state.schedule, images, compare, index);
-    let blob = reuse.get(key);
-    if (!blob) {
+    let image = reuse.get(key);
+    if (!image) {
       render ??= (await import('./schedule-png.js')).renderSchedulePng;
       const bytes = render(chart);
       if (!validSchedulePng(bytes)) throw new Error('Schedule renderer did not return a PNG');
-      blob = blobId(bytes);
-      pngs.set(blob, bytes);
-      reuse.set(key, blob);
+      image = { key, blob: blobId(bytes), size: bytes.length, sha256: hash(bytes) };
+      pngs.set(image.blob, bytes);
+      reuse.set(key, image);
     }
-    images[variant] = { key, blob };
+    images[variant] = image;
   }
-  const next = result.changed ? state : { ...state, generation: state.generation + 1,
+  const { imageSet, ...prior } = state;
+  const next = result.changed ? state : { ...prior, generation: state.generation + 1,
     publishedAt: new Date(Math.max(state.logicalAt, isoMillis(state.publishedAt), at)).toISOString() };
   return { ...result, changed: true, state: { ...next, images }, pngs };
 }
