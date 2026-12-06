@@ -16,8 +16,8 @@ const fixture = name => readFileSync(fixturePath(name));
 const current = JSON.parse(fixture('current.json')).schedule;
 const previous = JSON.parse(fixture('previous.json')).schedule;
 const pixel = ({ data, width }, x, y, channels = 3) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + channels)];
-const added = [243, 214, 216, 255];
-const cancelled = [210, 235, 221];
+const added = [255, 229, 227, 255];
+const cancelled = [223, 247, 228];
 const changed = row => row.changes.flatMap((change, slot) => change ? [[slot * 30, change]] : []);
 
 function withDays(intervals, complete, dates = current.dates) {
