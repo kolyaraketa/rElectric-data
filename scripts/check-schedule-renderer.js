@@ -16,7 +16,8 @@ const fixture = name => readFileSync(fixturePath(name));
 const current = JSON.parse(fixture('current.json')).schedule;
 const previous = JSON.parse(fixture('previous.json')).schedule;
 const pixel = ({ data, width }, x, y, channels = 3) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + channels)];
-const added = [255, 196, 196, 255];
+const added = [243, 214, 216, 255];
+const cancelled = [210, 235, 221];
 const changed = row => row.changes.flatMap((change, slot) => change ? [[slot * 30, change]] : []);
 
 function withDays(intervals, complete, dates = current.dates) {
@@ -101,15 +102,37 @@ test('renders the four cell states at the reference dimensions, with split icons
   ]);
 });
 
+test('antialiases yellow icon edges against the background in cells and legend', () => {
+  const status = withDays([[[60, 90], [150, 180]], null], [true, false]);
+  const png = PNG.sync.read(renderSchedulePng(prepareScheduleChart(status)));
+  const yellow = [242, 178, 0];
+  for (const [left, right, top] of [[276, 291, 240], [306, 321, 240], [387, 402, 333], [554, 568, 333]]) {
+    let antialiased = false;
+    for (let x = left; x < right; x++) {
+      const background = pixel(png, x, top - 1);
+      for (let y = top; y < top + 30; y++) {
+        const color = pixel(png, x, y);
+        const coverage = 1 - color[2] / background[2];
+        const blendsWithYellow = color.every((value, channel) =>
+          Math.abs(value - (background[channel] + (yellow[channel] - background[channel]) * coverage)) <= 1);
+        assert.ok(blendsWithYellow, `Unexpected yellow-half pixel at (${x}, ${y}): ${color}`);
+        antialiased ||= coverage > 0 && coverage < 1;
+      }
+    }
+    assert.ok(antialiased);
+  }
+});
+
 test('limits red and green overlays to changed halves and retains the grid geometry', () => {
   const rendered = renderSchedulePng(prepareScheduleChart(current, { previous }));
   const png = PNG.sync.read(rendered);
   assert.deepEqual([png.width, png.height], [1325, 413]);
   assert.deepEqual(rendered, fixture('changes.golden.png'));
-  assert.deepEqual(pixel(png, 353, 235), [187, 247, 208]);
+  assert.deepEqual(pixel(png, 353, 235), cancelled);
   assert.deepEqual(pixel(png, 375, 235), [255, 255, 255]);
   assert.deepEqual(pixel(png, 398, 235, 4), added);
   assert.deepEqual(pixel(png, 725, 330, 4), added);
+  assert.deepEqual(pixel(png, 942, 330), cancelled);
   assert.deepEqual(pixel(png, 420, 235), [226, 227, 229]);
 
   const firstHalf = withDays([[[0, 30]], null], [true, false]);
@@ -117,7 +140,7 @@ test('limits red and green overlays to changed halves and retains the grid geome
   const flipped = prepareScheduleChart(secondHalf, { previous: firstHalf });
   assert.deepEqual(changed(flipped.rows[0]), [[0, 'cancelled'], [30, 'added']]);
   const flipPng = PNG.sync.read(renderSchedulePng(flipped));
-  assert.deepEqual(pixel(flipPng, 218, 235), [187, 247, 208]);
+  assert.deepEqual(pixel(flipPng, 218, 235), cancelled);
   assert.deepEqual(pixel(flipPng, 242, 235, 4), added);
 });
 
@@ -161,9 +184,10 @@ test('renders a full matrix with red and green half-hours alongside unknown cell
   assert.deepEqual([png.width, png.height], [1325, 1094]);
   const y = 208 + 11 * 57 + 8;
   assert.deepEqual([353, 375, 420].map(x => pixel(png, x, y)),
-    [[187, 247, 208], [255, 255, 255], [226, 227, 229]]);
+    [cancelled, [255, 255, 255], [226, 227, 229]]);
   assert.deepEqual(pixel(png, 398, y, 4), added);
   assert.deepEqual(pixel(png, 725, 940, 4), added);
+  assert.deepEqual(pixel(png, 942, 940), cancelled);
   assert.deepEqual(pixel(png, 398, 216 + 57), [255, 255, 255]);
 });
 

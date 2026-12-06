@@ -22,7 +22,7 @@ const HOURS_LEFT = LEFT + LABEL;
 const palette = {
   bg: '#f6f8fb', panel: '#fff', ink: '#0e1624', muted: '#6b7785', header: '#f1f5f9',
   grid: '#e2e8f0', edge: '#cbd5e1', off: '#e2e3e5', swatchOff: '#d7dbe1', amber: '#f2b200',
-  added: '#FFC4C4', cancelled: '#bbf7d0', unknown: 'url(#unknown)',
+  added: '#F3D6D8', cancelled: '#D2EBDD', unknown: 'url(#unknown)',
 };
 
 const rect = (x, y, w, h, fill, edge = '') =>
@@ -42,8 +42,9 @@ function icon(x, y, first, second) {
 
   const unknown = first === 'unknown' || second === 'unknown';
   const firstOff = first === 'off';
+  // A single split fill keeps the yellow edges free of a black underlayer.
   const content = unknown ? bolt('#000', firstOff ? 'left' : 'right')
-    : bolt('#000') + (first === second ? '' : bolt(palette.amber, firstOff ? 'right' : 'left'));
+    : first === second ? bolt('#000') : bolt(`url(#yellow-${firstOff ? 'right' : 'left'})`);
   return `<g transform="translate(${x - 15} ${y - 15}) scale(1.5)">${content}</g>`
     + (unknown ? question(x + (firstOff ? 11 : -11), y, 18) : '');
 }
@@ -141,6 +142,12 @@ export function renderSchedulePng({ group, title, metadata, rows }) {
       font-family="Liberation Sans" fill="${palette.ink}">
     <defs>
       ${outage}
+      <linearGradient id="yellow-left" x2="20" gradientUnits="userSpaceOnUse">
+        <stop offset=".5" stop-color="${palette.amber}"/><stop offset=".5" stop-color="#000"/>
+      </linearGradient>
+      <linearGradient id="yellow-right" x2="20" gradientUnits="userSpaceOnUse">
+        <stop offset=".5" stop-color="#000"/><stop offset=".5" stop-color="${palette.amber}"/>
+      </linearGradient>
       <clipPath id="left-half"><rect width="10" height="20"/></clipPath>
       <clipPath id="right-half"><rect x="10" width="10" height="20"/></clipPath>
       <clipPath id="table"><rect x="${LEFT}" y="${top}" width="${TABLE}" height="${tableHeight}" rx="15"/></clipPath>
