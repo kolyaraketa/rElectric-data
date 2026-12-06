@@ -1,4 +1,5 @@
-import { classify, DISTRICTS } from './emergency.js';
+import { classify, classifyBucha, DISTRICTS } from './emergency.js';
+import { buchaView, observeBucha, seedBucha } from './bucha.js';
 import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
 import { AGGREGATE_MANIFEST, IMAGE_MANIFEST, advanceImageDays, aggregateManifest, imageManifest, recoverImageDays } from './schedule-images.js';
 import { isoMillis } from './time.js';
@@ -52,9 +53,10 @@ function decisionAt(notice, at) {
   const end = notice.observed + FRESH_MS;
   if (at >= end) return { districts: emptyDistricts, until: null, evidence: 'expired' };
   const decision = classify(notice.text, at, notice.anchor);
+  const bucha = classifyBucha(notice.text, at, notice.buchaAnchor ?? notice.anchor);
   const known = Object.values(decision.districts).some(status => status !== 'unknown');
   const evidence = known ? 'available' : decision.ended && decision.until == null ? 'expired' : 'ambiguous';
-  return { ...decision, scopedUntil: decision.until,
+  return { ...decision, bucha, scopedUntil: decision.until,
     until: evidence === 'expired' ? null : Math.min(end, decision.until ?? Infinity), evidence };
 }
 
@@ -64,12 +66,14 @@ function publishEvidence(state, at) {
   const hash = districtsHash(decision.districts);
   const priorUntil = isoMillis(previous?.validUntil);
   const until = decision.until;
+  const bucha = buchaView(state.bucha, decision.bucha, state.notice?.observed + FRESH_MS, at, previous?.bucha);
   const deadlineChanged = until !== priorUntil && (until == null || priorUntil == null || at >= priorUntil
     || until < priorUntil || until - priorUntil >= REFRESH_MS);
   if (previous?.hash === hash && previous.evidence === decision.evidence && !deadlineChanged
-    && districtsHash(previous.confirmed) === districtsHash(state.confirmed)) return false;
+    && districtsHash(previous.confirmed) === districtsHash(state.confirmed)
+    && JSON.stringify(previous.bucha) === JSON.stringify(bucha)) return false;
   state.emergency = { hash, districts: decision.districts, confirmed: { ...state.confirmed }, evidence: decision.evidence,
-    validUntil: until == null ? null : iso(until), source: state.notice?.source ?? null };
+    validUntil: until == null ? null : iso(until), source: state.notice?.source ?? null, bucha };
   return true;
 }
 
@@ -119,11 +123,13 @@ function observe(state, row, at) {
   const stored = state.anchors.find(item => item.hash === attentionHash);
   const anchor = stored?.at ?? observed;
   const evidence = !body ? (blob == null ? 'missing' : 'invalid') : !parsed ? 'failed' : text ? 'invalid' : 'missing';
-  state.notice = { observed, anchor, text: attentionHash ? text : null, evidence, source };
+  const buchaAnchor = state.bucha.anchors.find(item => item.hash === attentionHash)?.at ?? observed;
+  state.notice = { observed, anchor, buchaAnchor, text: attentionHash ? text : null, evidence, source };
   const changed = acceptSchedule(state, row, parsed ? scheduleOrder(json.fact, at, state.order) : null, observed);
 
   if (!attentionHash) return changed;
   const decision = decisionAt(state.notice, at);
+  const buchaChanged = observeBucha(state.bucha, decision.bucha, state.generation + 1, at, attentionHash, buchaAnchor);
   const known = DISTRICTS.filter(district => decision.districts[district] !== 'unknown');
   const changes = [];
   for (const district of known) {
@@ -148,12 +154,14 @@ function observe(state, row, at) {
     append(state, { type: 'emergency', revision, at: iso(at), hash: districtsHash(state.confirmed), changes },
       { districts: { ...state.confirmed }, source });
   }
-  return changed || changes.length > 0 || timeScoped && !stored;
+  return changed || buchaChanged || changes.length > 0 || timeScoped && !stored;
 }
 
 export function advance(previous, observations, now, timerHorizon = now) {
   if (!Number.isFinite(now) || !Number.isFinite(timerHorizon) || timerHorizon > now) throw new Error('Invalid evaluation clock');
   const state = structuredClone(previous);
+  state.bucha ??= seedBucha(previous.confirmed.bucha, previous.notice?.text
+    ? classifyBucha(previous.notice.text, previous.logicalAt, previous.notice.anchor) : null, previous.anchors, previous.notice);
   let changed = false;
   let count = 0;
   let previousSchedule;

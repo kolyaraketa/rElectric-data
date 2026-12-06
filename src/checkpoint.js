@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { validBuchaCheckpoint } from './bucha.js';
 import { DISTRICTS } from './emergency.js';
 import { GROUPS, hash, validScheduleUpdate } from './schedule.js';
 import { slotsFor } from './schedule-chart.js';
@@ -148,6 +149,7 @@ function validate(state) {
     || !(state.notice.source.blob == null || oid(state.notice.source.blob))
     || (state.notice.text != null && (typeof state.notice.text !== 'string' || !nonnegative(state.notice.observed)
       || !nonnegative(state.notice.anchor) || hash(state.notice.text) !== state.notice.source.attentionHash))
+    || state.notice.buchaAnchor != null && (!nonnegative(state.notice.buchaAnchor) || state.notice.buchaAnchor > state.logicalAt)
     || !Array.isArray(state.anchors) || state.anchors.length > ANCHOR_LIMIT
     || new Set(state.anchors.map(anchor => anchor.hash)).size !== state.anchors.length
     || state.anchors.some(anchor => !digest(anchor.hash) || !nonnegative(anchor.at) || anchor.at > state.logicalAt
@@ -156,6 +158,7 @@ function validate(state) {
     || state.emergency.hash !== operationalHash(state.emergency.districts)
     || operationalHash(state.emergency.confirmed) !== operationalHash(state.confirmed)
     || !statuses.has(state.emergency.evidence)
+    || !validBuchaCheckpoint(state, published)
     || state.emergency.validUntil != null && !(isoMillis(state.emergency.validUntil) > published)
     || (state.schedule == null ? state.order != null || state.scheduleVerification != null
       : !validSchedule(state.schedule) || !day(state.order?.day) || state.order.day !== state.schedule.dates[0]

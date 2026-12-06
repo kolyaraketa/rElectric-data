@@ -142,3 +142,126 @@ export function classify(text, asOf, anchor = asOf) {
   }
   return { districts, until: next, ended };
 }
+
+const repair = /усунен[оаі]|ліквідован[оаі]|ліквідували|усунули/u;
+const networkFailure = /аварі\p{L}*\s+(?:в|у|на)\s+(?:електро)?мереж|локальн\p{L}*\s+аварі|пошкоджен\p{L}*\s+енергооб|(?:усунен\p{L}*|ліквідован\p{L}*)\s+аварі/u;
+const failureImpact = /знеструмлен|зникло\s+світло|відсутн\p{L}*\s+світло|спостерігаються\s+відключення|сталася\s+аварі|локальн\p{L}*\s+аварі/u;
+const schedulesBack = /(?:знову|відновлено|повернулися|повертаємося|повернулись).*графік|графік.*(?:знову\s+діють|відновлено)/u;
+const schedulesOn = /(?:графік\p{L}*\s+(?:відключень|знеструмлень)\s+діють|діють\s+графік\p{L}*\s+(?:відключень|знеструмлень))/u;
+const schedulesOff = /графік\p{L}*(?:\s+відключень)?\s+не\s+діють/u;
+const recommendation = /уникн|запобіг|просимо\s+економ|розумно\s+спожива/u;
+const buchaCity = /(?:^|\s)(?:в|у)\s+(?:(?:місті|м\.)\s+)?бучі(?!\p{L})/u;
+const districtAdjective = `(?:${Object.values(stems).join('|')})\\p{L}*`;
+const districtList = new RegExp(`${districtAdjective}(?:(?:,\\s*|\\s+(?:та|і|й|або)\\s+)${districtAdjective})+\\s+район(ах|ів|и|ами)(?!\\p{L})`, 'giu');
+const singularDistrict = { ах: 'і', ів: 'у', и: '', ами: 'ом' };
+const sharedBuchaScope = /^(\s*[ув]\s+бучанському\s+районі\s+)((?:усунено|ліквідовано)\s+(?:локальну\s+)?аварію\s+[ув]\s+(?:електро)?мережі)\s+(?:та|і|й)\s+((?:за\s+(?:розпорядженням|наказом)\s+нек\s+укренерго\s+)?(?:діють|застосовуються|запроваджено|введено)\s+екстрен\p{L}*\s+відключення(?:\s+електроенергії)?)(?=[.\n;!?]|$)/gimu;
+
+function buchaText(raw, kind, status, follow) {
+  const text = raw.replace(/\s+/gu, ' ').replace(districtList, (list, ending) => {
+    const adjective = list.match(/бучанськ\p{L}*/iu)?.[0];
+    return adjective ? `${adjective} район${singularDistrict[ending.toLowerCase()]}` : list;
+  });
+  const otherDistrict = namesIn(text.toLowerCase()).some(district => district !== 'bucha');
+  if (!text || otherDistrict || text.length > 900) {
+    const place = status === 'partial' ? 'У частині Бучанського району' : 'У Бучанському районі';
+    return kind === 'order' ? `${place} застосовуються екстрені відключення.`
+      : `${place} є відключення через аварію в електромережі.`;
+  }
+  return text + (follow ? ` ${follow}` : '');
+}
+
+export function classifyBucha(text, at, anchor) {
+  const clauses = (text ?? '').normalize('NFC').replace(sharedBuchaScope, '$1$2. $1$3')
+    .split(/([\n;!?]+|(?<!(?<!\p{L})(?:смт|м|обл))\.(?=\s|$)|\s+(?:але|проте)\s+)/iu);
+  const evidence = [];
+  const named = new Set();
+  let scoped = false;
+  for (let i = 0; i < clauses.length; i += 2) {
+    const raw = clauses[i].trim();
+    const line = raw.toLowerCase().replace(/(?<!\p{L})обл\.(?=\s|$)/gu, 'області');
+    if (!line || recommendation.test(line)) continue;
+    if (line === 'тут графіки не діють') {
+      const preceding = clauses[i - 2]?.toLowerCase() ?? '';
+      if (networkFailure.test(preceding) || emergency.test(preceding)) continue;
+    }
+    const localFailure = networkFailure.test(line);
+    const ordered = emergency.test(line);
+    const suspension = schedulesOff.test(line);
+    const kind = localFailure && ordered ? 'mixed' : localFailure ? 'local' : ordered ? 'order'
+      : stabilization.test(line) || schedulesBack.test(line) || schedulesOn.test(line) || suspension ? 'schedules' : null;
+    if (!kind) continue;
+
+    const exception = exclusion.exec(line);
+    const tail = exception ? line.slice(exception.index + exception[0].length) : '';
+    const resumed = /^[^,]+,\s*((?:у|в|по|на)\s+.+)$/u.exec(tail);
+    const scope = exception ? line.slice(0, exception.index) + (resumed ? ' ' + resumed[1] : '') : line;
+    const omittedScope = resumed ? tail.slice(0, tail.indexOf(',')) : tail;
+    const omitted = namesIn(omittedScope);
+    if (/^(?:міста\s+)?бучі(?!\p{L})/u.test(omittedScope)) omitted.push('bucha');
+    const districts = namesIn(scope);
+    const cityScope = city.test(scope) || cityName.test(scope) || /(?:^|\s)(?:м|смт)\.\s/u.test(scope);
+    const buchaPlace = districts.includes('bucha') || buchaCity.test(scope);
+    const regional = regionalScope.test(scope);
+    const remaining = rest.test(scope);
+    const unspecifiedPlace = unknownPlace.test(scope.replace(regionalScope, ' '));
+    const broad = !districts.length && !cityScope && !otherPlace.test(scope) &&
+      !unspecifiedPlace && (regional || !districtScope.test(scope));
+    const uncertain = !districts.length && !cityScope && (localFailure && !wholeRegion.test(scope) || regional && unspecifiedPlace);
+    if (districts.length && !districtScope.test(scope) && !community.test(scope) && !cityScope
+      || otherPlace.test(scope) || cityScope && !buchaPlace || !buchaPlace && !remaining && !broad && !uncertain && !districts.length
+      || exception?.[1] && !wholeRegion.test(scope) || exception && !omitted.length) continue;
+
+    const { current: applicable, next, ended } = timeScope(line, at, anchor);
+    if (buchaPlace || broad || uncertain || remaining || omitted.includes('bucha')) scoped ||= next != null || !!ended;
+    const limited = part.test(scope) || cityScope || community.test(scope);
+    const negated = negation.test(line);
+    const excluded = omitted.includes('bucha');
+    let status = 'unknown';
+    if (applicable && !uncertain && !speculative.test(line) && !notYet.test(line) && !partialNegation.test(line)) {
+      if (kind === 'order') {
+        if (!limited && (notInEffect.test(line) && !negation.test(line.replace(notInEffect, ' ')) || lifted.test(line) && !negated)) status = 'normal';
+        else if (current.test(line) && !negated) status = limited ? 'partial' : 'active';
+        if (excluded && status === 'active') {
+          status = excludedPart.test(omittedScope) || community.test(omittedScope) || city.test(omittedScope)
+            || !districtScope.test(omittedScope) ? 'partial' : 'normal';
+        } else if (excluded) status = 'unknown';
+      } else if (kind === 'local' && !negated && !excluded && (buchaPlace || wholeRegion.test(scope))) {
+        if (repair.test(line)) status = limited ? 'unknown' : 'normal';
+        else if (failureImpact.test(line)) status = limited ? 'partial' : 'active';
+      } else if (kind === 'schedules' && !negated && !limited && !excluded && !lifted.test(line)
+        && (current.test(line) || schedulesBack.test(line))) status = 'normal';
+    }
+    if ((kind === 'order' || kind === 'local') && (status === 'active' || status === 'partial')) {
+      districts.forEach(district => named.add(district));
+      if (buchaPlace) named.add('bucha');
+    }
+    const follow = clauses[i + 2]?.trim();
+    const punctuation = /^[.!?]+$/u.test(clauses[i + 1]) ? clauses[i + 1] : '.';
+    const relevantFollow = /^тут графіки не діють$/iu.test(follow) ? follow + '.' : '';
+    const rawException = exclusion.exec(raw.toLowerCase());
+    const announcement = rawException && !excluded && !resumed && broad
+      ? raw.slice(0, rawException.index).replace(/[,\s]+$/u, '') : raw;
+    evidence.push({ kind, status, next, buchaPlace, broad: broad || uncertain, remaining,
+      outsideWindow: !applicable && (next != null || ended),
+      excluded: excluded && kind === 'order' && (buchaPlace || regional),
+      suspension: suspension && applicable,
+      raw: excluded && broad && status === 'partial' ? '' : announcement + punctuation, follow: relevantFollow });
+  }
+  const applicable = evidence.filter(item => item.buchaPlace || item.excluded || item.broad
+    || item.remaining && named.size > 0 && !named.has('bucha'));
+  const pick = kind => {
+    const items = applicable.filter(item => item.kind === kind && !item.outsideWindow);
+    const result = new Set(items.map(item => item.status));
+    if (result.size !== 1) return null;
+    const [item] = items;
+    if (item.status === 'unknown') return null;
+    const until = Math.min(...items.map(({ next }) => next ?? Infinity));
+    return { state: item.status, until,
+      ...(item.status !== 'normal' && { text: buchaText(item.raw, kind, item.status, item.follow) }) };
+  };
+  const order = pick('order'), local = pick('local');
+  const blocked = applicable.some(item => item.suspension || item.kind === 'mixed'
+    || item.kind === 'order' && !order || item.kind === 'local' && !local);
+  const schedules = !blocked && (!order || order.state === 'normal') && (!local || local.state === 'normal') ? pick('schedules') : null;
+  return { order: order ?? schedules, local: local ?? schedules, repaired: local?.state === 'normal', blocked, scoped };
+}
