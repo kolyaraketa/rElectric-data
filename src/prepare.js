@@ -1,14 +1,16 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { archivedScheduleReader, checkImageBudget, fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { readDeliveryReceipts, resolveDeliveryPlan } from './delivery-receipts.js';
 import { r2ImageUploader } from './image-storage.js';
 import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
 
 function describe(result, head, files) {
-  console.log(JSON.stringify({ head, checkpoint: result.state.cursor, changed: result.changed,
+  const imageObjects = checkImageBudget(files, imageEntries(result.state.images));
+  console.log(JSON.stringify({ head, checkpoint: result.state.cursor, changed: result.changed, imageObjects,
     streamId: result.state.streamId, generation: result.state.generation, publishedAt: result.state.publishedAt,
     lastEventId: result.state.lastId, snapshotBytes: Buffer.byteLength(files['v1/snapshot.json']),
     emergency: result.state.emergency?.districts ?? null }));
@@ -42,9 +44,20 @@ if (mode === 'local' && reference && revision && output) {
     // Expire silence only through the start of the pinned-head read.
     const timerHorizon = Date.now();
     const { head, metadata } = fetchHistory(work, state.cursor);
-    const result = await withScheduleImages(
-      advance(state, rows(work, metadata), Date.now(), timerHorizon), timerHorizon, { damagedImages },
-    );
+    const updated = advance(state, rows(work, metadata), Date.now(), timerHorizon);
+    const schedule = updated.state.schedule;
+    let deliveryPlan = null;
+    const deliveryMode = process.env.SCHEDULE_DIFF_DELIVERY_ENABLED ?? '';
+    if (!['', 'false', 'true'].includes(deliveryMode)) throw new Error('Invalid schedule diff delivery mode');
+    if (schedule && deliveryMode === 'true') {
+      const receipts = await readDeliveryReceipts(schedule.dates, process.env);
+      const cached = state.images?.deliveryBasis ? state.images.deliveryHistory : [];
+      const known = [...cached, ...state.events.filter(event => event.type === 'schedule')
+        .map(event => JSON.parse(state.payloads[event.payload]))];
+      deliveryPlan = await resolveDeliveryPlan(schedule, state.schedule, receipts, known,
+        archivedScheduleReader(repo, work, state.streamId));
+    }
+    const result = await withScheduleImages(updated, timerHorizon, { damagedImages, deliveryPlan });
     const files = render(result.state);
     describe(result, head, files);
     if (mode === 'publish' && (result.changed || result.state.images && !state.imageSet)) {

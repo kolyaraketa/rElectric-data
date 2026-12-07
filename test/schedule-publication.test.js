@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { DATA_REF, GUARD_REF, publish, readPublication } from '../src/git.js';
+import { r2ImageUploader } from '../src/image-storage.js';
 import { imageEntries, validSchedulePng, withScheduleImages } from '../src/schedule-images.js';
 import { advance, emptyState, render } from '../src/state.js';
 
@@ -139,9 +140,9 @@ test('uses the immediately preceding accepted revision across catch-up and midni
   });
   assert.equal(revised.state.images.days['2026-12-05'].prior.revision, intermediate.revision);
   assert.equal(revised.state.images.revision, rolled.revision);
-  assert.equal(charts.length, 2);
-  assert.equal(charts[1].rows.length, 1);
-  assert.deepEqual(charts[1].rows[0].changes.slice(0, 4), ['cancelled', 'added', null, null]);
+  const prepared = charts.find(chart => chart.rows[0].changes[0] === 'cancelled' && !chart.rows[0].changes[2]);
+  assert.equal(prepared.rows.length, 1);
+  assert.deepEqual(prepared.rows[0].changes.slice(0, 4), ['cancelled', 'added', null, null]);
   for (const bad of [{ revision: 'e'.repeat(40) }, { intervals: ['invalid', null] }]) {
     const damaged = structuredClone(revised.state);
     Object.assign(damaged.images.days['2026-12-05'].prior, bad);
@@ -169,18 +170,20 @@ test('retains each date’s highlights through another date’s change, polling,
     render: () => assert.fail('unchanged chart was rendered'),
   });
   assert.equal(unchanged.state.images.changes.blob, highlighted.state.images.changes.blob);
-  let chart;
-  const record = { render: model => { if (model.group !== null) chart = model; return renderSchedulePng(model); } };
+  const charts = [];
+  const record = { render: model => { if (model.group !== null) charts.push(model); return renderSchedulePng(model); } };
   const next = await prepare(highlighted.state, [elsewhere], when + 2000, record);
-  assert.deepEqual(chart.rows.map(row => row.changes.slice(0, 4)),
-    [['added', null, null, null], [null, null, 'cancelled', 'added']]);
+  assert.deepEqual(charts.find(chart => chart.rows[0].changes[0] === 'added' && chart.rows[1].changes[2] === 'cancelled')
+    .rows.map(row => row.changes.slice(0, 4)), [['added', null, null, null], [null, null, 'cancelled', 'added']]);
+  charts.length = 0;
   const rollover = await prepare(initial.state, [first, elsewhere, rolled], midnight, record);
-  assert.deepEqual(chart.rows[0].changes.slice(0, 4), [null, null, 'cancelled', 'added']);
+  assert.deepEqual(charts.find(chart => chart.rows[0].changes[2] === 'cancelled').rows[0].changes.slice(0, 4),
+    [null, null, 'cancelled', 'added']);
   assert.deepEqual(JSON.parse(render(rollover.state)[manifest]).comparisons['2026-12-05'], {
     revision: elsewhere.revision, previousRevision: first.revision,
   });
   const split = await prepare(JSON.parse(JSON.stringify(next.state)), [rolled], midnight);
-  assert.deepEqual(split.state.images, rollover.state.images);
+  assert.deepEqual(imageEntries(split.state.images).slice(0, 6), imageEntries(rollover.state.images).slice(0, 6));
 });
 
 test('carries the date baseline after its source revisions leave the retained event ring', async () => {
@@ -197,6 +200,197 @@ test('carries the date baseline after its source revisions leave the retained ev
   assert.deepEqual(next.state.images.groupDays['GPV2.1'], highlighted.state.images.groupDays['GPV2.1']);
   assert.equal(next.state.images.changes.blob, highlighted.state.images.changes.blob);
   validateCheckpoint(JSON.parse(JSON.stringify(next.state)));
+});
+
+test('prepares both scopes against each possible published predecessor, across midnight', async () => {
+  const a = observation('a', when, { tomorrow: { 1: 'first', 2: 'second' }, tomorrowOther: { 1: 'first' } });
+  const b = observation('b', midnight - 1, { tomorrow: { 1: 'second', 2: 'second' }, tomorrowOther: { 1: 'first' } });
+  const c = observation('c', midnight, { day: originalDay + 86_400, today: { 1: 'no', 2: 'first' }, other: { 1: 'first' } });
+  const initial = await prepare(emptyState(), [a], when);
+  assert.equal(initial.state.images.plain.blob, initial.state.images.changes.blob);
+  assert.equal(initial.state.images.tomorrow.blob, initial.state.images.tomorrowChanges.blob);
+  const delivered = prior => ({ deliveryPlan: {
+    basis: { main: [prior.source.revision, null], today: [prior.source.revision], tomorrow: [] }, history: [prior],
+  } });
+  const skipped = await prepare(initial.state, [b, c], midnight, delivered(initial.state.schedule));
+  const intermediate = await prepare(initial.state, [b], midnight - 1);
+  const updated = await prepare(intermediate.state, [c], midnight, delivered(intermediate.state.schedule));
+  const { PNG } = await import('pngjs');
+  const rgb = (pngs, ref, x, y) => {
+    const { width, data } = PNG.sync.read(pngs.get(ref[0]));
+    return data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3).toString('hex');
+  };
+  assert.deepEqual(Object.keys(JSON.parse(render(skipped.state)[manifest]).delivery), [a.revision]);
+  for (const [result, prior, added, unchanged] of [[skipped, a, 1, 0], [updated, b, 0, 1]]) {
+    const files = render(result.state);
+    const individual = JSON.parse(files[manifest]).delivery[prior.revision];
+    const aggregate = JSON.parse(files[matrixManifest]).todayDelivery[prior.revision];
+    const cellX = i => 215 + Math.floor(i * 22.5);
+    assert.equal(rgb(result.pngs, individual, cellX(added), 233), 'ffe5e3');
+    assert.equal(rgb(result.pngs, aggregate, cellX(added), 842), 'ffe5e3');
+    assert.notEqual(rgb(result.pngs, individual, cellX(unchanged), 233), 'ffe5e3');
+    assert.notEqual(rgb(result.pngs, aggregate, cellX(unchanged), 842), 'ffe5e3');
+    assert.equal(rgb(result.pngs, individual, cellX(3), 233), 'dff7e4');
+    assert.equal(rgb(result.pngs, aggregate, cellX(3), 842), 'dff7e4');
+  }
+  const restarted = JSON.parse(JSON.stringify(updated.state));
+  validateCheckpoint(restarted);
+  const heartbeat = await prepare(restarted, [], midnight + 3_600_000, {
+    ...delivered(intermediate.state.schedule), render: () => assert.fail('unchanged delivery chart rendered'),
+  });
+  assert.deepEqual(heartbeat.state.images.delivery, restarted.images.delivery);
+});
+
+test('keeps a previous tomorrow row when a newer main photo omitted it', async () => {
+  const a = observation('a', when, { today: { 1: 'first' }, tomorrow: { 1: 'first' } });
+  const b = observation('b', when + 1, { today: { 1: 'second' } });
+  const c = observation('c', when + 2, { today: { 1: 'second' }, tomorrow: { 1: 'second' } });
+  const { renderSchedulePng } = await import('../src/schedule-png.js');
+  const charts = new Map();
+  const initial = advance(emptyState(), [a], when).state;
+  const previous = advance(initial, [b], when + 1).state;
+  const result = await prepare(previous, [c], when + 2, {
+    deliveryPlan: { basis: { main: [b.revision, a.revision], today: [], tomorrow: [] }, history: [initial.schedule, previous.schedule] }, render: chart => {
+    const bytes = renderSchedulePng(chart);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    charts.set(sha256, chart);
+    return bytes;
+  } });
+  const files = render(result.state);
+  assert.equal(Object.keys(JSON.parse(files[manifest]).delivery).length, 0);
+  const variants = JSON.parse(files[`v1/images/delivery/main/${b.revision}.json`]);
+  const chart = charts.get(variants[a.revision][1]);
+  assert.deepEqual(chart.rows.map(row => row.changes.slice(0, 2)), [[null, null], ['cancelled', 'added']]);
+  validateCheckpoint(result.state);
+});
+
+test('renders only the witnessed main basis from dense schedule history', async () => {
+  const observations = Array.from({ length: 32 }, (_, i) => ({
+    ...observation('b', when + i, { today: { 1: i % 2 ? 'no' : 'yes' }, tomorrow: { 1: 'first' } }),
+    revision: String(i + 1).padStart(40, '0'),
+  }));
+  const result = advance(emptyState(), observations, when + 40);
+  const prior = JSON.parse(result.state.payloads[result.state.events[0].payload]);
+  const prepared = await withScheduleImages(result, when + 40, { deliveryPlan: {
+    basis: { main: [prior.source.revision, prior.source.revision], today: [], tomorrow: [] },
+    history: [prior],
+  } });
+  const group = JSON.parse(render(prepared.state)[manifest]);
+  assert.deepEqual(Object.keys(group.delivery), [prior.source.revision]);
+  assert.equal(prepared.state.images.deliveryHistory.length, 1);
+  assert(imageEntries(prepared.state.images).length <= 7);
+});
+
+test('bounds a fully occupied two-date delivery plan to fifteen PNGs and small manifests', async t => {
+  const observations = Array.from({ length: 11 }, (_, i) => observation(i.toString(16), when + i, {
+    today: { [i + 1]: 'first' }, tomorrow: { [i + 1]: 'second' },
+  }));
+  const current = observation('f', when + 11, { today: { 17: 'no' }, tomorrow: { 20: 'no' } });
+  const result = advance(emptyState(), [...observations, current], when + 11);
+  const history = result.state.events.slice(0, 10).map(event => JSON.parse(result.state.payloads[event.payload]));
+  const revisions = history.map(prior => prior.source.revision);
+  const basis = { main: revisions.slice(0, 2), today: revisions.slice(2, 6), tomorrow: revisions.slice(6, 10) };
+  const started = performance.now();
+  const prepared = await withScheduleImages(result, when + 11, { deliveryPlan: { basis, history } });
+  const files = render(prepared.state);
+  const pngBytes = [...prepared.pngs.values()].reduce((bytes, png) => bytes + png.length, 0);
+  assert.equal(prepared.pngs.size, 15);
+  const mainBytes = Buffer.byteLength(files[manifest]);
+  const aggregateBytes = Buffer.byteLength(files[matrixManifest]);
+  const pairBytes = Buffer.byteLength(files[`v1/images/delivery/main/${revisions[0]}.json`]);
+  assert(mainBytes <= 4096 && aggregateBytes <= 16 * 1024 && pairBytes <= 1024);
+  t.diagnostic(`PNG bytes ${pngBytes}, manifest bytes ${mainBytes}/${aggregateBytes}/${pairBytes}, local preparation ${Math.round(performance.now() - started)} ms`);
+  await assert.rejects(withScheduleImages(result, when + 11, { deliveryPlan: {
+    basis: { ...basis, today: revisions.slice(2, 7) }, history,
+  }, render: assert.fail }), /Invalid or oversized schedule delivery baseline plan/);
+});
+
+test('publishes a newer six-image guarded generation from the original variant checkpoint', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'prepared-delivery-rollback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q');
+  git('init', '-q', '--bare', 'remote.git');
+  git('remote', 'add', 'origin', join(dir, 'remote.git'));
+
+  const prior = await prepare(emptyState(), [observation('a', when)], when);
+  const previous = prior.state.schedule;
+  const base = publish(dir, '', prior.state, prior.pngs);
+  const current = await prepare(prior.state, [observation('b', when + 1, { today: { 2: 'first' } })], when + 1, {
+    deliveryPlan: { basis: { main: [previous.source.revision, null], today: [previous.source.revision], tomorrow: [] }, history: [previous] },
+  });
+  // Exercise the original writer's wire/checkpoint layout, including its image paths.
+  const original = structuredClone(current.state);
+  delete original.images.deliveryBasis;
+  original.images.deliveryHistory = [{ source: { revision: previous.source.revision }, dates: previous.dates, any: previous.any,
+    groups: Object.fromEntries(Object.entries(previous.groups).map(([group, { intervals, complete }]) => [group, { intervals, complete }])) }];
+  const originalHead = publish(dir, base, original, current.pngs);
+  const checkpoint = readPublication(dir);
+  assert.equal(checkpoint.base, originalHead);
+  assert(checkpoint.state.images.delivery.main[previous.source.revision]);
+  const recovery = await prepare(checkpoint.state, [], Date.now(), { deliveryPlan: null });
+  assert.equal(recovery.changed, true);
+  assert.equal(recovery.state.generation, current.state.generation + 1);
+  assert.equal(recovery.state.streamId, current.state.streamId);
+  assert.equal(recovery.state.lastDigest, current.state.lastDigest);
+  assert.equal(recovery.state.schedule.hash, current.state.schedule.hash);
+  assert.equal(imageEntries(recovery.state.images).length, 6);
+  const stored = new Set();
+  const next = publish(dir, originalHead, recovery.state, recovery.pngs, key => stored.add(key));
+  for (const ref of [DATA_REF, GUARD_REF]) assert.equal(git('--git-dir=remote.git', 'rev-parse', ref), next);
+  const recovered = readPublication(dir);
+  assert.equal(recovered.damagedImages.size, 0);
+  assert(stored.size <= 6);
+  assert(!Object.hasOwn(JSON.parse(render(recovered.state)[manifest]), 'delivery'));
+  assert(!git('ls-tree', '-r', '--name-only', next).includes('v1/images/delivery/'));
+});
+
+test('refreshes unchanged upstream data when the confirmed receipt basis advances', async () => {
+  const prior = observation('a', when);
+  const next = observation('b', when + 1, { today: { 2: 'first' } });
+  const current = observation('c', when + 2, { today: { 2: 'no' } });
+  const first = advance(emptyState(), [prior], when).state.schedule;
+  const second = advance(emptyState(), [next], when + 1).state.schedule;
+  const choose = schedule => ({ deliveryPlan: {
+    basis: { main: [schedule.source.revision, null], today: [schedule.source.revision], tomorrow: [] },
+    history: [schedule],
+  } });
+  const before = await prepare(emptyState(), [prior, next, current], when + 2, choose(first));
+  const after = await prepare(before.state, [], when + 3, choose(second));
+  assert.equal(after.state.generation, before.state.generation + 1);
+  assert.deepEqual(after.state.events, before.state.events);
+  assert.equal(after.state.schedule.source.revision, current.revision);
+  assert.deepEqual(Object.keys(after.state.images.delivery.main), [next.revision]);
+  assert.notEqual(after.state.images.delivery.main[next.revision].image.blob, before.state.images.delivery.main[prior.revision].image.blob);
+  validateCheckpoint(after.state);
+});
+
+test('bounds a full R2 upload attempt even when several calls succeed slowly', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'prepared-image-deadline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bytes = readFileSync(new URL('fixtures/gpv-6-2-main.golden.png', import.meta.url));
+  const signature = createHash('sha256').update(bytes).digest('hex');
+  let now = 0;
+  const timeouts = [];
+  const uploader = r2ImageUploader({ R2_ACCOUNT_ID: 'a'.repeat(32), R2_IMAGE_BUCKET: 'valid-bucket',
+    R2_IMAGE_ACCESS_KEY_ID: 'sample', R2_IMAGE_SECRET_ACCESS_KEY: 'sample' }, {
+    now: () => now,
+    run(command, args, options) {
+      assert.equal(command, 'aws');
+      assert.equal(options.env.SCHEDULE_D1_READ_TOKEN, undefined);
+      assert.equal(options.killSignal, 'SIGKILL');
+      timeouts.push(options.timeout);
+      now += options.timeout;
+      if (args.includes('get-object')) writeFileSync(args.at(-1), bytes);
+      return { status: 0, stdout: JSON.stringify({ ContentLength: bytes.length, ContentType: 'image/png', Metadata: { sha256: signature } }) };
+    },
+  });
+  const image = { size: bytes.length, sha256: signature };
+  for (let i = 0; i < 3; i++) uploader('key-' + i, bytes, image, dir);
+  assert.throws(() => uploader('key-3', bytes, image, dir), /Schedule R2 upload deadline exceeded/);
+  assert.deepEqual(timeouts, [12_000, 12_000, 12_000, 12_000, 12_000, 12_000, 12_000, 6_000]);
+  assert.throws(() => uploader('key-4', bytes, image, dir), /Schedule R2 upload deadline exceeded/);
+  assert.equal(now, 90_000);
 });
 
 test('fully decodes PNGs and rejects corrupt image data inside complete chunks', () => {
@@ -312,7 +506,7 @@ test('ships PNGs, manifest, and JSON in one guarded tree and retains it on a fai
   const legacyResult = await prepare(legacy, [], when);
   assert.equal(legacyResult.state.generation, legacy.generation + 1);
   const initial = await prepare(emptyState(), [first], when);
-  const { groupDays, today, todayChanges, tomorrow, tomorrowChanges, ...legacyImages } = initial.state.images;
+  const { groupDays, today, todayChanges, tomorrow, tomorrowChanges, delivery, deliveryHistory, ...legacyImages } = initial.state.images;
   legacyImages.prior = null;
   delete legacyImages.days;
   delete legacyImages.previousRevision;

@@ -84,6 +84,9 @@ jobs:
           R2_IMAGE_BUCKET: ${{ vars.R2_IMAGE_BUCKET }}
           R2_IMAGE_ACCESS_KEY_ID: ${{ secrets.R2_IMAGE_ACCESS_KEY_ID }}
           R2_IMAGE_SECRET_ACCESS_KEY: ${{ secrets.R2_IMAGE_SECRET_ACCESS_KEY }}
+          SCHEDULE_DIFF_DELIVERY_ENABLED: ${{ vars.SCHEDULE_DIFF_DELIVERY_ENABLED }}
+          SCHEDULE_D1_DATABASE_ID: ${{ vars.SCHEDULE_D1_DATABASE_ID }}
+          SCHEDULE_D1_READ_TOKEN: ${{ secrets.SCHEDULE_D1_READ_TOKEN }}
           DATA_PUBLICATION_ENABLED: ${{ vars.ENABLE_DATA_PUBLICATION }}
           ALLOW_DATA_BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
         run: |

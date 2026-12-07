@@ -1,12 +1,12 @@
 import { hash } from './schedule.js';
 import { imageObjectKey, verifyImageBytes } from './image-storage.js';
 import { randomUUID } from 'node:crypto';
-import { blobId, hasImageChecksum, imageEntries, validSchedulePng } from './schedule-images.js';
+import { AGGREGATE_MANIFEST, IMAGE_MANIFEST, MAX_IMAGE_OBJECTS, blobId, hasImageChecksum, imageEntries, validSchedulePng } from './schedule-images.js';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { emptyState, oid, render } from './state.js';
+import { REGION, advance, emptyState, oid, render } from './state.js';
 import { digestAt, validateCheckpoint } from './checkpoint.js';
 
 export const UPSTREAM = 'https://github.com/uapowerguardkit/outage-data-ua.git';
@@ -23,10 +23,11 @@ const COMPACT_BRIDGE = {
 };
 const RECOVERY_PATHS = [SOURCE_PATH, `:(exclude,glob)${SOURCE_PATH}/**`];
 
-function git(repo, args, { input, env, binary = false } = {}) {
+function git(repo, args, { input, env, binary = false, timeout = 65_000, maxBuffer = 20 * MAX_BLOB } = {}) {
+  const { SCHEDULE_D1_READ_TOKEN: _, ...gitEnv } = process.env;
   const result = spawnSync('git', ['-C', repo, ...args], {
-    input, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env },
-    encoding: binary ? null : 'utf8', timeout: 65_000, maxBuffer: 20 * MAX_BLOB,
+    input, env: { ...gitEnv, GIT_TERMINAL_PROMPT: '0', ...env },
+    encoding: binary ? null : 'utf8', timeout, maxBuffer,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -36,13 +37,13 @@ function git(repo, args, { input, env, binary = false } = {}) {
   return binary ? result.stdout : result.stdout.trimEnd();
 }
 
-function sourceBlob(repo, revision) {
-  const [mode, , blob] = git(repo, ['ls-tree', revision, '--', SOURCE_PATH]).split(/\s+/);
+function sourceBlob(repo, revision, options) {
+  const [mode, , blob] = git(repo, ['ls-tree', revision, '--', SOURCE_PATH], options).split(/\s+/);
   return mode === '100644' || mode === '100755' ? blob : null;
 }
 
-function firstParents(repo, head, limit = MAX_HISTORY) {
-  return git(repo, ['rev-list', '--first-parent', `--max-count=${limit}`, head]).split('\n');
+function firstParents(repo, head, limit = MAX_HISTORY, options) {
+  return git(repo, ['rev-list', '--first-parent', `--max-count=${limit}`, head], options).split('\n');
 }
 
 // null signals that the cursor cannot be proven to belong to this first-parent view.
@@ -57,9 +58,9 @@ export function history(repo, head, cursor, limit = MAX_HISTORY) {
   return replayRange(repo, head, cursor);
 }
 
-function replayRange(repo, head, cursor, paths = [SOURCE_PATH]) {
+function replayRange(repo, head, cursor, paths = [SOURCE_PATH], options) {
   const log = git(repo, ['log', '--first-parent', '--diff-merges=first-parent', '--reverse', '--no-renames',
-    '--format=%H %cI', '--raw', '--no-abbrev', `${cursor}..${head}`, '--', ...paths]);
+    '--format=%H %cI', '--raw', '--no-abbrev', `${cursor}..${head}`, '--', ...paths], options);
   const result = [];
   let row;
   for (const line of log.split('\n').filter(Boolean)) {
@@ -217,6 +218,76 @@ export function fetchHistory(repo, cursor, upstream = UPSTREAM, { initial = INIT
   return { head, metadata };
 }
 
+export function archivedScheduleReader(repo, upstreamRepo, streamId) {
+  const deadline = performance.now() + 35_000;
+  function remaining() {
+    const ms = Math.floor(deadline - performance.now());
+    if (ms < 1) throw new Error('Historical schedule lookup deadline exceeded');
+    return Math.min(ms, 10_000);
+  }
+  function read(dir, revision, path, maxBuffer) {
+    const show = () => git(dir, ['show', `${revision}:${path}`], { timeout: remaining(), maxBuffer });
+    try {
+      return show();
+    } catch {
+      git(dir, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--depth=1', 'origin', revision],
+        { timeout: remaining() });
+      return show();
+    }
+  }
+  function logicalClock(row) {
+    function rootOfHistory() {
+      const ancestry = firstParents(upstreamRepo, row.revision, MAX_HISTORY + 1, { timeout: remaining() });
+      if (ancestry.length > MAX_HISTORY) throw new Error('Historical schedule clock exceeds replay budget');
+      const root = ancestry.at(-1);
+      const [header] = git(upstreamRepo, ['cat-file', 'commit', root],
+        { timeout: remaining(), maxBuffer: MAX_BLOB }).split('\n\n', 1);
+      // The raw parent header distinguishes a shallow boundary from a root.
+      return /^parent /m.test(header) ? null : root;
+    }
+
+    let root = rootOfHistory();
+    if (!root) {
+      git(upstreamRepo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--filter=blob:none',
+        `--depth=${MAX_HISTORY}`, 'origin', row.revision], { timeout: remaining() });
+      root = rootOfHistory();
+      if (!root) throw new Error('Incomplete first-parent history for historical schedule clock');
+    }
+    const at = Date.parse(row.at);
+    if (root === row.revision) return at;
+    const rootAt = Date.parse(git(upstreamRepo, ['show', '-s', '--format=%cI', root], { timeout: remaining() }));
+    const observations = replayRange(upstreamRepo, row.revision, root, [SOURCE_PATH], { timeout: remaining() });
+    return observations.reduce((latest, observation) => Math.max(latest, Date.parse(observation.at)), Math.max(at, rootAt));
+  }
+  return ({ revision, prepared_commit: commit }) => {
+    if (!oid(revision) || !oid(commit)) throw new Error('Invalid historical schedule source identity');
+    let archived;
+    try {
+      archived = read(repo, commit, 'v1/snapshot.json', 32 * 1024);
+    } catch {
+      // The upstream object can survive GitHub retention of detached prepared generations.
+      try {
+        const json = JSON.parse(read(upstreamRepo, revision, SOURCE_PATH, MAX_BLOB));
+        const row = utcRow({ revision, blob: sourceBlob(upstreamRepo, revision, { timeout: remaining() }), json,
+          at: git(upstreamRepo, ['show', '-s', '--format=%cI', revision], { timeout: remaining() }) });
+        if (!row.blob) throw new Error();
+        // Normal replay carries the maximum observation time forward before validating the pinned input.
+        const state = emptyState(streamId);
+        state.logicalAt = logicalClock(row);
+        const schedule = advance(state, [row], state.logicalAt).state.schedule;
+        if (!schedule) throw new Error();
+        return schedule;
+      } catch {
+        throw new Error(`Historical schedule baseline ${revision} unavailable from prepared and upstream archives`);
+      }
+    }
+    const snapshot = JSON.parse(archived);
+    if (snapshot.version !== 1 || snapshot.region !== REGION || snapshot.timezone !== 'Europe/Kyiv'
+      || snapshot.streamId !== streamId) throw new Error('Invalid historical prepared schedule stream');
+    return snapshot.schedule;
+  };
+}
+
 function publicationBase(repo) {
   const listing = git(repo, ['ls-remote', '--refs', 'origin', DATA_REF, GUARD_REF]);
   if (!listing) return '';
@@ -242,6 +313,15 @@ function readCheckpoint(repo, base) {
 
 function damagedBlobs(repo, ids) {
   if (!ids.size) return new Set();
+  // The Git helper bounds stdout. Each PNG can use up to one MiB.
+  if (ids.size > 16) {
+    const list = Array.from(ids);
+    const damaged = new Set();
+    for (let i = 0; i < list.length; i += 16) {
+      for (const id of damagedBlobs(repo, new Set(list.slice(i, i + 16)))) damaged.add(id);
+    }
+    return damaged;
+  }
   let bytes;
   try {
     bytes = git(repo, ['cat-file', '--batch'], { input: [...ids].join('\n') + '\n', binary: true,
@@ -305,6 +385,17 @@ export function readPublication(repo) {
   return { base, state, damagedImages: verifyPublicationTree(repo, base, state) };
 }
 
+export function checkImageBudget(files, images) {
+  const count = new Set(images.map(([, image]) => image.sha256 ?? image.blob)).size;
+  if (count > MAX_IMAGE_OBJECTS) throw new Error('Schedule image capacity exceeded');
+  for (const [path, body] of Object.entries(files)) {
+    const limit = path === IMAGE_MANIFEST ? 4096 : path === AGGREGATE_MANIFEST ? 16 * 1024
+      : path.startsWith('v1/images/delivery/main/') ? 1024 : Infinity;
+    if (limit !== Infinity && Buffer.byteLength(body) > limit) throw new Error(`Schedule image manifest capacity exceeded for ${path}`);
+  }
+  return count;
+}
+
 export function publish(repo, base, state, pngs = new Map(), uploadImage) {
   if (uploadImage && state.images) state = { ...state, imageSet: `${Date.parse(state.publishedAt)}/${randomUUID()}` };
   validateCheckpoint(state);
@@ -325,6 +416,8 @@ export function publish(repo, base, state, pngs = new Map(), uploadImage) {
     throw new Error('Invalid publication bootstrap');
   }
   const images = imageEntries(state.images);
+  const files = render(state);
+  checkImageBudget(files, images);
   const previousImages = imageEntries(previous?.images).map(([, image]) => image);
   const fresh = new Map();
   for (const [, image] of images) {
@@ -355,7 +448,7 @@ export function publish(repo, base, state, pngs = new Map(), uploadImage) {
       // A publisher that outlives the protected window cannot expose swept keys.
       if (Date.now() - Date.parse(stamp) >= 10 * 60_000) throw new Error('Schedule R2 publication window elapsed');
     }
-    const entries = Object.entries(render(state)).map(([path, input]) => {
+    const entries = Object.entries(files).map(([path, input]) => {
       const blob = git(repo, ['hash-object', '-w', '--stdin'], { input });
       return `100644 ${blob}\t${path}\n`;
     });

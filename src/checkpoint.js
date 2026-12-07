@@ -3,7 +3,7 @@ import { validBuchaCheckpoint } from './bucha.js';
 import { DISTRICTS } from './emergency.js';
 import { GROUPS, hash, validScheduleUpdate } from './schedule.js';
 import { slotsFor } from './schedule-chart.js';
-import { IMAGE_GROUP, hasImageChecksum, imageDay, imageDaysFromHistory, imageEntries, retainedImagePrior, validImageInputs } from './schedule-images.js';
+import { IMAGE_GROUP, hasImageChecksum, imageDay, imageDaysFromHistory, imageEntries, retainedImagePrior, validDeliveryInputs, validImageInputs } from './schedule-images.js';
 import { REGION, EVENT_LIMIT, ANCHOR_LIMIT, digest, eventDigest, oid, streamIdValid } from './state.js';
 import { isoMillis, nextDay } from './time.js';
 
@@ -57,7 +57,7 @@ export function digestAt(ring, id) {
   return id >= ring.firstId ? ring.events[id - ring.firstId]?.digest : undefined;
 }
 
-function validSchedule(schedule) {
+export function validSchedule(schedule) {
   return validSource(schedule?.source) && Array.isArray(schedule.dates) && schedule.dates.length === 2
     && schedule.dates.every(day) && Array.isArray(schedule.any) && schedule.any.length === 2
     && schedule.any.every(value => value == null || typeof value === 'boolean')
@@ -123,7 +123,9 @@ function validImages(state, schedules) {
       || ((state.imageSet !== undefined || entry.size !== undefined || entry.sha256 !== undefined) && !hasImageChecksum(entry))) return false;
     blobs.set(entry.key, entry.blob);
   }
-  if (Object.hasOwn(images, 'days')) return validImageDays(state, schedules) && validImageInputs(state.schedule, images);
+  if (images.deliveryBasis && (!Array.isArray(images.deliveryHistory) || !images.deliveryHistory.every(validSchedule))) return false;
+  if (Object.hasOwn(images, 'days')) return validImageDays(state, schedules) && validImageInputs(state.schedule, images)
+    && validDeliveryInputs(state.schedule, images, schedules);
   if (Object.hasOwn(images, 'groupDays')) return false;
   const { prior } = images;
   const retained = retainedImagePrior(state);

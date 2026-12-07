@@ -1,7 +1,7 @@
 import { classify, classifyBucha, DISTRICTS } from './emergency.js';
 import { buchaView, observeBucha, seedBucha } from './bucha.js';
 import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
-import { AGGREGATE_MANIFEST, IMAGE_MANIFEST, advanceImageDays, aggregateManifest, imageManifest, recoverImageDays } from './schedule-images.js';
+import { AGGREGATE_MANIFEST, IMAGE_MANIFEST, advanceImageDays, aggregateManifest, imageManifest, mainDeliveryPairs, recoverImageDays } from './schedule-images.js';
 import { isoMillis } from './time.js';
 
 export const REGION = 'kyiv-region';
@@ -215,6 +215,7 @@ export function render(state) {
   };
   if (state.images) files[IMAGE_MANIFEST] = imageManifest(state.images, state.imageSet);
   if (state.images?.groupDays) files[AGGREGATE_MANIFEST] = aggregateManifest(state.images, state.schedule.dates, state.imageSet);
+  if (state.images?.delivery) Object.assign(files, mainDeliveryPairs(state.images));
   const { hash: scheduleHash, dates, any, source, groups } = state.schedule ?? {};
   for (const group of GROUPS) {
     files[`v1/groups/${group}.json`] = { ...header, timezone: 'Europe/Kyiv',
