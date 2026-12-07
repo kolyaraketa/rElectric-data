@@ -226,12 +226,12 @@ test('prepares both scopes against each possible published predecessor, across m
     const individual = JSON.parse(files[manifest]).delivery[prior.revision];
     const aggregate = JSON.parse(files[matrixManifest]).todayDelivery[prior.revision];
     const cellX = i => 215 + Math.floor(i * 22.5);
-    assert.equal(rgb(result.pngs, individual, cellX(added), 233), 'ffe5e3');
-    assert.equal(rgb(result.pngs, aggregate, cellX(added), 842), 'ffe5e3');
-    assert.notEqual(rgb(result.pngs, individual, cellX(unchanged), 233), 'ffe5e3');
-    assert.notEqual(rgb(result.pngs, aggregate, cellX(unchanged), 842), 'ffe5e3');
-    assert.equal(rgb(result.pngs, individual, cellX(3), 233), 'dff7e4');
-    assert.equal(rgb(result.pngs, aggregate, cellX(3), 842), 'dff7e4');
+    assert.equal(rgb(result.pngs, individual, cellX(added), 233), 'ffdedc');
+    assert.equal(rgb(result.pngs, aggregate, cellX(added), 842), 'ffdedc');
+    assert.notEqual(rgb(result.pngs, individual, cellX(unchanged), 233), 'ffdedc');
+    assert.notEqual(rgb(result.pngs, aggregate, cellX(unchanged), 842), 'ffdedc');
+    assert.equal(rgb(result.pngs, individual, cellX(3), 233), 'd6f5dd');
+    assert.equal(rgb(result.pngs, aggregate, cellX(3), 842), 'd6f5dd');
   }
   const restarted = JSON.parse(JSON.stringify(updated.state));
   validateCheckpoint(restarted);
