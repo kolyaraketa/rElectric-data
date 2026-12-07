@@ -156,13 +156,21 @@ const districtList = new RegExp(`${districtAdjective}(?:(?:,\\s*|\\s+(?:та|і|
 const singularDistrict = { ах: 'і', ів: 'у', и: '', ами: 'ом' };
 const sharedBuchaScope = /^(\s*[ув]\s+бучанському\s+районі\s+)((?:усунено|ліквідовано)\s+(?:локальну\s+)?аварію\s+[ув]\s+(?:електро)?мережі)\s+(?:та|і|й)\s+((?:за\s+(?:розпорядженням|наказом)\s+нек\s+укренерго\s+)?(?:діють|застосовуються|запроваджено|введено)\s+екстрен\p{L}*\s+відключення(?:\s+електроенергії)?)(?=[.\n;!?]|$)/gimu;
 
-function buchaText(raw, kind, status, follow) {
-  const text = raw.replace(/\s+/gu, ' ').replace(districtList, (list, ending) => {
+function scopeBuchaText(raw, local = false) {
+  const original = raw.replace(/\s+/gu, ' ');
+  const text = original.replace(districtList, (list, ending) => {
     const adjective = list.match(/бучанськ\p{L}*/iu)?.[0];
     return adjective ? `${adjective} район${singularDistrict[ending.toLowerCase()]}` : list;
   });
-  const otherDistrict = namesIn(text.toLowerCase()).some(district => district !== 'bucha');
-  if (!text || otherDistrict || text.length > 900) {
+  if (namesIn(text.toLowerCase()).some(district => district !== 'bucha')) return '';
+  return local && text !== original
+    ? text.replace(/знеструмлені( частково)?(?= |[.!?]|$)/iu, (_, partial) => partial ? 'частково знеструмлено' : 'знеструмлено')
+    : text;
+}
+
+function buchaText(raw, kind, status, follow) {
+  const text = scopeBuchaText(raw, kind === 'local');
+  if (!text || text.length > 900) {
     const place = status === 'partial' ? 'У частині Бучанського району' : 'У Бучанському районі';
     return kind === 'order' ? `${place} застосовуються екстрені відключення.`
       : `${place} є відключення через аварію в електромережі.`;
@@ -245,6 +253,7 @@ export function classifyBucha(text, at, anchor) {
       outsideWindow: !applicable && (next != null || ended),
       excluded: excluded && kind === 'order' && (buchaPlace || regional),
       suspension: suspension && applicable,
+      stabilization: kind === 'schedules' && stabilization.test(line) && !schedulesBack.test(line),
       raw: excluded && broad && status === 'partial' ? '' : announcement + punctuation, follow: relevantFollow });
   }
   const applicable = evidence.filter(item => item.buchaPlace || item.excluded || item.broad
@@ -263,5 +272,7 @@ export function classifyBucha(text, at, anchor) {
   const blocked = applicable.some(item => item.suspension || item.kind === 'mixed'
     || item.kind === 'order' && !order || item.kind === 'local' && !local);
   const schedules = !blocked && (!order || order.state === 'normal') && (!local || local.state === 'normal') ? pick('schedules') : null;
-  return { order: order ?? schedules, local: local ?? schedules, repaired: local?.state === 'normal', blocked, scoped };
+  const context = [...new Set(applicable.filter(item => item.stabilization && item.status === 'normal')
+    .map(item => scopeBuchaText(item.raw)).filter(Boolean))].join('\n');
+  return { order: order ?? schedules, local: local ?? schedules, repaired: local?.state === 'normal', blocked, scoped, context };
 }

@@ -1,5 +1,7 @@
 export const BUCHA_NOTICE_MS = 15 * 60_000;
 const ANCHORS = 64;
+const MAX_NOTICE_TEXT = 1024;
+const validText = text => typeof text === 'string' && text.length <= MAX_NOTICE_TEXT && !!text.trim();
 const causes = ['order', 'local'];
 const active = state => state === 'active' || state === 'partial';
 const restricted = state => causes.some(cause => active(state[cause]));
@@ -58,9 +60,17 @@ export function buchaView(state, evidence, freshUntil, at, previous) {
     if (until <= at) continue;
     const saved = previous?.notices.find(item => item.kind === notice.kind && item.generation === notice.generation);
     const validUntil = saved?.validUntil > at && saved.validUntil < until ? saved.validUntil : until;
-    notices.push({ ...notice, validUntil, ...(key !== 'clear' && { text: evidence[cause].text }) });
+    const view = { ...notice, validUntil };
+    if (key !== 'clear') {
+      const { text } = evidence[cause];
+      const withContext = evidence.context && evidence.context + '\n\n' + text;
+      view.text = validText(withContext) ? withContext : text;
+    }
+    notices.push(view);
   }
-  return { restricted: restricted(state), notices };
+  const isRestricted = restricted(state);
+  return { restricted: isRestricted, notices,
+    ...(!isRestricted && notices.length && validText(evidence.context) && { recoveryContext: evidence.context }) };
 }
 
 export function validBuchaCheckpoint({ bucha, emergency, generation, logicalAt }, published) {
@@ -73,7 +83,8 @@ export function validBuchaCheckpoint({ bucha, emergency, generation, logicalAt }
       || !Number.isSafeInteger(anchor.at) || anchor.at < 0 || anchor.at > logicalAt || !Array.isArray(anchor.causes)
       || anchor.causes.some(cause => !causes.includes(cause)))
     || !causes.every(cause => active(bucha[cause]) || ['normal', 'unknown'].includes(bucha[cause]))
-    || view?.restricted !== restricted(bucha) || !Array.isArray(view.notices)) return false;
+    || view?.restricted !== restricted(bucha) || !Array.isArray(view.notices)
+    || view.recoveryContext !== undefined && (view.restricted || view.notices.length !== 1 || !validText(view.recoveryContext))) return false;
   const stored = Object.entries(bucha.notices);
   if (!stored.every(([key, notice]) => notice && Number.isSafeInteger(notice.generation)
     && notice.generation > 0 && notice.generation <= generation
@@ -83,6 +94,6 @@ export function validBuchaCheckpoint({ bucha, emergency, generation, logicalAt }
   return new Set(view.notices.map(notice => notice.kind)).size === view.notices.length
     && view.notices.every(({ validUntil, text, ...notice }) => Number.isSafeInteger(validUntil) && validUntil > published
       && validUntil <= notice.at + BUCHA_NOTICE_MS
-      && (causes.includes(notice.kind) ? typeof text === 'string' && text.trim() && text.length <= 1024 : text === undefined)
+      && (causes.includes(notice.kind) ? validText(text) : text === undefined)
       && stored.some(([, saved]) => JSON.stringify(saved) === JSON.stringify(notice)));
 }

@@ -12,7 +12,26 @@ const dec3 = {
   at: '2026-12-03T08:03:43Z', lastUpdated: '2026-12-03T08:01:33.553Z',
   hash: 'cbe107ee8b7c729b1184f8e246963a1ebb4bd28050c4473b243abcbf583324c5', text: dec2('dd471d7').text,
 };
+const dec7 = [
+  {
+    sha: '44cfafc4824a406d3cebf9da29576c217b8b9d6c',
+    blob: '0f62da87a1552558bd1e5dd67f447e85e9be4028',
+    at: '2026-12-07T08:21:21Z',
+    lastUpdated: '2026-12-07T08:21:08.493Z',
+    hash: 'be6cc4d0f2bb977abe76c61601c3b1d4e6797cfc3adaf43b40eb1d3fcec4d67a',
+    text: 'За наказом НЕК Укренерго 07.12 діють стабілізаційні відключення електроенергії.\nЧерез аварію в мережі знеструмлені частково Броварський та Бучанський райони. Тут графіки не діють.',
+  },
+  {
+    sha: '76f976fbb34c047c262de344bee7ef6341539950',
+    blob: 'fa5103864c4cef84aaf410771cfc958b95bb3657',
+    at: '2026-12-07T08:26:11Z',
+    lastUpdated: '2026-12-07T08:25:56.472Z',
+    hash: '52c1865a4d093358f171d5513e3349b63a2c14987ed704754c07245606c59799',
+    text: 'За наказом НЕК Укренерго 07.12 діють стабілізаційні відключення електроенергії.\nЧерез аварію в мережі знеструмлено частково Бориспільський район. Тут графіки не діють.',
+  },
+];
 const start = Date.parse('2026-12-03T08:00:00Z');
+const dec2Context = 'За наказом НЕК Укренерго 02.12 діють стабілізаційні відключення електроенергії.';
 const stabilization = 'За наказом НЕК Укренерго 03.12 діють стабілізаційні відключення електроенергії.';
 const order = 'За розпорядженням НЕК Укренерго в Бучанському районі застосовуються екстрені відключення.';
 const local = 'Через аварію в мережі знеструмлено частково Бучанський район. Тут графіки не діють.';
@@ -50,7 +69,7 @@ function harness() {
 test('December 2 local failure and emergency order followed by repeated December 3 DTEK text', () => {
   const { observe } = harness();
   const failure = observe(dec2('cad59ec'));
-  assert.deepEqual(failure.notices.map(n => [n.kind, n.text]), [['local', local]]);
+  assert.deepEqual(failure.notices.map(n => [n.kind, n.text]), [['local', dec2Context + '\n\n' + local]]);
   const restriction = observe(dec2('92d7222'));
   assert.deepEqual(restriction.notices.map(n => n.kind), ['order']);
   const [first] = restriction.notices;
@@ -66,7 +85,7 @@ test('December 2 local failure and emergency order followed by repeated December
 test('local scopes and unrelated text stay out of the notification', () => {
   const { observe } = harness();
   const multi = observe(dec2('0044ca0'));
-  assert.equal(multi.notices[0].text, 'Через аварію в мережі знеструмлені частково Бучанський район. Тут графіки не діють.');
+  assert.equal(multi.notices[0].text, dec2Context + '\n\nЧерез аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
   const ignored = harness().observe(stabilization + '\nЧерез аварію в мережі знеструмлено частково Фастівський район.');
   assert.deepEqual(ignored, { restricted: false, notices: [] });
   const partial = harness().observe('У Бучанській громаді сталася локальна аварія в мережі.');
@@ -175,4 +194,36 @@ test('an expired prior clause cannot veto a current affirmative order', () => {
   const { observe } = harness();
   const result = observe('02.12 у Бучанському районі скасовано екстрені відключення. 03.12 у Бучанському районі діють екстрені відключення.');
   assert.deepEqual(result.notices.map(n => n.kind), ['order']);
+});
+
+test('December 7 projects the original stabilization context with Bucha-only activation and recovery', () => {
+  const { observe, tick } = harness();
+  const context = 'За наказом НЕК Укренерго 07.12 діють стабілізаційні відключення електроенергії.';
+  const [active] = observe(dec7[0]).notices;
+  assert.equal(active.kind, 'local');
+  assert.equal(active.text, context + '\n\nЧерез аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
+  const restored = observe(dec7[1]);
+  assert.equal(restored.restricted, false);
+  const [recovery] = restored.notices;
+  assert.equal(recovery.kind, 'schedules');
+  assert.equal(restored.recoveryContext, context);
+  assert.ok(recovery.generation > active.generation);
+  assert.deepEqual(tick(recovery.at + 60_000), restored);
+  assert.deepEqual(tick(recovery.validUntil), { restricted: false, notices: [] });
+});
+
+test('preserves source wording, date, and hours only for applicable stabilization context', () => {
+  const hours = 'За наказом НЕК Укренерго 03.12 з 09:10 до 11:13 діють стабілізаційні відключення електроенергії.';
+  const unrelated = 'У Фастівському районі діють стабілізаційні відключення електроенергії.';
+  const suggestion = 'Просимо економно споживати електроенергію.';
+  const { observe } = harness();
+  assert.equal(observe([hours, unrelated, order, suggestion].join('\n')).notices[0].text, hours + '\n\n' + order);
+  const cancelled = observe([cancel, unrelated, suggestion].join('\n'));
+  assert.equal(cancelled.notices[0].kind, 'cancelled');
+  assert.equal(cancelled.recoveryContext, undefined);
+  const repairCase = harness().observe;
+  repairCase(local);
+  const repaired = repairCase([repair, hours, suggestion].join('\n'));
+  assert.equal(repaired.notices[0].kind, 'repaired');
+  assert.equal(repaired.recoveryContext, hours);
 });
