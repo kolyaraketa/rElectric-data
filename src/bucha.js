@@ -61,11 +61,7 @@ export function buchaView(state, evidence, freshUntil, at, previous) {
     const saved = previous?.notices.find(item => item.kind === notice.kind && item.generation === notice.generation);
     const validUntil = saved?.validUntil > at && saved.validUntil < until ? saved.validUntil : until;
     const view = { ...notice, validUntil };
-    if (key !== 'clear') {
-      const { text } = evidence[cause];
-      const withContext = evidence.context && evidence.context + '\n\n' + text;
-      view.text = validText(withContext) ? withContext : text;
-    }
+    if (key !== 'clear') view.text = evidence[cause].text;
     notices.push(view);
   }
   const isRestricted = restricted(state);

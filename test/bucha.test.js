@@ -30,8 +30,13 @@ const dec7 = [
     text: 'За наказом НЕК Укренерго 07.12 діють стабілізаційні відключення електроенергії.\nЧерез аварію в мережі знеструмлено частково Бориспільський район. Тут графіки не діють.',
   },
 ];
+const dec10 = {
+  sha: '50c3ba8726ad487119414c665072c2eacf341efa', blob: '4e170500984daa008894eed636fd5e5f0174cd62',
+  at: '2026-12-10T09:01:32Z', lastUpdated: '2026-12-10T09:01:21.425Z',
+  hash: 'a38091291e88fe5d96723af099337d4f07b8ed8295f739503354486fd2d074b9',
+  text: 'За наказом НЕК Укренерго 10.12 діють стабілізаційні відключення електроенергії.\nЧерез аварію в мережі знеструмлені частково Бучанський, Фастівський та Обухівський райони. Тут графіки не діють.',
+};
 const start = Date.parse('2026-12-03T08:00:00Z');
-const dec2Context = 'За наказом НЕК Укренерго 02.12 діють стабілізаційні відключення електроенергії.';
 const stabilization = 'За наказом НЕК Укренерго 03.12 діють стабілізаційні відключення електроенергії.';
 const order = 'За розпорядженням НЕК Укренерго в Бучанському районі застосовуються екстрені відключення.';
 const local = 'Через аварію в мережі знеструмлено частково Бучанський район. Тут графіки не діють.';
@@ -69,7 +74,7 @@ function harness() {
 test('December 2 local failure and emergency order followed by repeated December 3 DTEK text', () => {
   const { observe } = harness();
   const failure = observe(dec2('cad59ec'));
-  assert.deepEqual(failure.notices.map(n => [n.kind, n.text]), [['local', dec2Context + '\n\n' + local]]);
+  assert.deepEqual(failure.notices.map(n => [n.kind, n.text]), [['local', local]]);
   const restriction = observe(dec2('92d7222'));
   assert.deepEqual(restriction.notices.map(n => n.kind), ['order']);
   const [first] = restriction.notices;
@@ -85,11 +90,20 @@ test('December 2 local failure and emergency order followed by repeated December
 test('local scopes and unrelated text stay out of the notification', () => {
   const { observe } = harness();
   const multi = observe(dec2('0044ca0'));
-  assert.equal(multi.notices[0].text, dec2Context + '\n\nЧерез аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
+  assert.equal(multi.notices[0].text, 'Через аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
   const ignored = harness().observe(stabilization + '\nЧерез аварію в мережі знеструмлено частково Фастівський район.');
   assert.deepEqual(ignored, { restricted: false, notices: [] });
   const partial = harness().observe('У Бучанській громаді сталася локальна аварія в мережі.');
   assert.equal(partial.notices[0].kind, 'local');
+  assert.equal(partial.notices[0].text, 'У Бучанській громаді сталася локальна аварія в мережі.');
+});
+
+test('December 10 projects only the partial Bucha network failure from the source bulletin', () => {
+  const projection = harness().observe(dec10);
+  assert.equal(projection.restricted, true);
+  assert.deepEqual(projection.notices.map(({ kind, text }) => [kind, text]), [['local',
+    'Через аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.']]);
+  assert.equal(projection.recoveryContext, undefined);
 });
 
 test('overlapping restrictions require affirmative clearance of the last applicable cause', () => {
@@ -107,7 +121,8 @@ test('overlapping restrictions require affirmative clearance of the last applica
 
 test('expired or ambiguous evidence holds the last confirmed restriction', () => {
   const { observe, tick } = harness();
-  observe('До 10:02 у Бучанському районі діють екстрені відключення.');
+  const timed = 'До 10:02 у Бучанському районі діють екстрені відключення.';
+  assert.equal(observe(timed).notices[0].text, timed);
   assert.deepEqual(tick(start + 3 * 60_000), { restricted: true, notices: [] });
   assert.deepEqual(observe(stabilization + '\nУ Бучанському районі скасовано не всі екстрені відключення.', 4),
     { restricted: true, notices: [] });
@@ -119,8 +134,11 @@ test('expired or ambiguous evidence holds the last confirmed restriction', () =>
 
 test('new episodes and changes of Bucha coverage get a new generation', () => {
   const { observe } = harness();
-  const partial = observe('У частині Бучанського району застосовуються екстрені відключення.');
+  const partialOrder = 'У частині Бучанського району застосовуються екстрені відключення.';
+  const partial = observe(partialOrder);
   const full = observe(order);
+  assert.equal(partial.notices[0].text, partialOrder);
+  assert.equal(full.notices[0].text, order);
   assert.ok(full.notices[0].generation > partial.notices[0].generation);
   observe(cancel);
   assert.ok(observe(order).notices[0].generation > full.notices[0].generation);
@@ -175,6 +193,7 @@ test('retiring an affirmative local episode lets a repeated relative-time notice
   const { observe } = harness();
   const timed = 'До 10:30 ' + local;
   const first = observe(timed).notices[0];
+  assert.equal(first.text, timed);
   assert.deepEqual(observe(repair).notices.map(n => n.kind), ['repaired']);
   const next = observe(timed, 24 * 60).notices[0];
   assert.equal(next.kind, 'local');
@@ -196,12 +215,12 @@ test('an expired prior clause cannot veto a current affirmative order', () => {
   assert.deepEqual(result.notices.map(n => n.kind), ['order']);
 });
 
-test('December 7 projects the original stabilization context with Bucha-only activation and recovery', () => {
+test('December 7 projects stabilization context only on the Bucha recovery', () => {
   const { observe, tick } = harness();
   const context = 'За наказом НЕК Укренерго 07.12 діють стабілізаційні відключення електроенергії.';
   const [active] = observe(dec7[0]).notices;
   assert.equal(active.kind, 'local');
-  assert.equal(active.text, context + '\n\nЧерез аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
+  assert.equal(active.text, 'Через аварію в мережі частково знеструмлено Бучанський район. Тут графіки не діють.');
   const restored = observe(dec7[1]);
   assert.equal(restored.restricted, false);
   const [recovery] = restored.notices;
@@ -217,7 +236,7 @@ test('preserves source wording, date, and hours only for applicable stabilizatio
   const unrelated = 'У Фастівському районі діють стабілізаційні відключення електроенергії.';
   const suggestion = 'Просимо економно споживати електроенергію.';
   const { observe } = harness();
-  assert.equal(observe([hours, unrelated, order, suggestion].join('\n')).notices[0].text, hours + '\n\n' + order);
+  assert.equal(observe([hours, unrelated, order, suggestion].join('\n')).notices[0].text, order);
   const cancelled = observe([cancel, unrelated, suggestion].join('\n'));
   assert.equal(cancelled.notices[0].kind, 'cancelled');
   assert.equal(cancelled.recoveryContext, undefined);
