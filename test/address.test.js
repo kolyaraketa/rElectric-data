@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { selectBuilding } from '../scripts/observe-address.js';
-import { addressObservation, withAddress } from '../src/address.js';
+import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { hash } from '../src/schedule.js';
 import { withScheduleImages } from '../src/schedule-images.js';
@@ -277,6 +277,21 @@ for (const [kind, record] of [['repair', repair], ['extraordinary', order], ['st
     assert.ok(addressObservation(body({ ...record, start_date: stamp(10) }, 10), time(15)));
   });
 }
+
+test('transfers only the category and two exact clocks without decimal timestamp mask collisions', () => {
+  const observed = time(9) + 12345;
+  const input = addressObservation(body(repair, 5), observed);
+  const wire = jobObservation(input);
+  assert.match(wire, /^local,[A-J]{13},[A-J]{13}$/);
+  const prior = regional(empty);
+  const apply = value => withAddress(prior, advance(prior, [], time(10)), value, time(10)).state.emergency.address;
+  assert.deepEqual(apply(wire), { kind: 'local', at: observed, updated: time(5), generation: 2, supported: true });
+  for (const bad of [wire + '\n', wire.slice(0, -1) + '0', wire.replace('local', 'unknown'),
+    jobObservation(['local', time(5) + 1, observed].join(',')), jobObservation(sample(repair, 11)),
+    jobObservation(['local', time(-5), observed].join(','))]) assert.equal(apply(bad).kind, 'normal');
+  for (const bad of [null, input + '\n', 'unknown,' + time(5) + ',' + observed, input + ',extra'])
+    assert.equal(jobObservation(bad), null);
+});
 
 test('treats the observation job output as untrusted and rejects malformed or out-of-window transfers', () => {
   const active = regional(order);

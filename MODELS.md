@@ -58,7 +58,7 @@ Evidence loss and restoration change the snapshot. Operational events require af
 
 ### Building emergency projection
 
-The read-only observation job skips setup unless all three address secrets are configured. The publisher waits for the job and validates its category and two timestamps. A skipped lookup, failure or invalid tuple supplies no evidence. Ordinary schedule and district publication continues.
+The read-only observation job skips setup unless all three address secrets are configured. The publisher waits for the job and validates its category and two timestamps. In the job output each timestamp has 13 letters, with A through J representing decimal digits 0 through 9. Both clocks must use the same format. The publisher also accepts the original decimal tuple and applies the same freshness and ordering checks. A skipped lookup, failure or invalid tuple supplies no evidence. Ordinary schedule and district publication continues.
 
 The optional `emergency.address` in the checkpoint and combined snapshot also appears as `address` in `v1/emergency.json`. Its fields are `kind`, original transition `generation`, observation time `at`, provider clock `updated` (both Unix milliseconds) and boolean `supported`. No group list, address, free text or estimated restoration time is stored. It does not append district or schedule events.
 

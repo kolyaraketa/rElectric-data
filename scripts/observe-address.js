@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs';
-import { addressObservation } from '../src/address.js';
+import { addressObservation, jobObservation } from '../src/address.js';
 
 const url = 'https://www.dtek-krem.com.ua/ua/shutdowns';
 
@@ -51,7 +51,7 @@ if (import.meta.main) {
   if (inputs.some(Boolean)) {
     try {
       if (inputs.some(value => !value?.trim() || value.length > 120 || /[\r\n]/.test(value))) throw new Error();
-      const sample = await observe(inputs);
+      const sample = jobObservation(await observe(inputs));
       if (!sample) throw new Error();
       appendFileSync(process.env.GITHUB_OUTPUT, 'observation=' + sample + '\n');
     } catch {
