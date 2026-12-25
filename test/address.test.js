@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { selectBuilding } from '../scripts/observe-address.js';
+import { buildingLookup, selectBuilding } from '../scripts/observe-address.js';
 import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { hash } from '../src/schedule.js';
@@ -38,7 +38,8 @@ function step(state, m, input, watermark) {
 }
 
 test('exact form selection discards unrelated records and aborts on a challenge or missing building', async t => {
-  const input = ['test city', 'test street', 'target'];
+  const values = ['test city', 'test street', 'target'];
+  const input = buildingLookup(values);
   const fixture = { ...body(null), data: { unrelated: order, target: repair } };
   const globals = { location: { href: 'https://www.dtek-krem.com.ua/ua/shutdowns' },
     document: { title: '', querySelector: () => null }, DisconSchedule: { streets: { 'test city': ['test street'] } },
@@ -47,20 +48,49 @@ test('exact form selection discards unrelated records and aborts on a challenge 
       assert.equal(options.type, 'POST');
       const form = new URLSearchParams(options.data);
       assert.equal(form.get('method'), 'getHomeNum');
-      assert.deepEqual(input.map((_, i) => form.get('data[' + i + '][value]')), input);
+      assert.deepEqual(values.map((_, i) => form.get('data[' + i + '][value]')), values);
       return { done(callback) { callback(fixture, null, { status: 200 }); return this; }, fail() {} };
     } } } };
   Object.assign(globalThis, globals);
   t.after(() => { for (const key in globals) delete globalThis[key]; });
   assert.deepEqual(await selectBuilding(input), body(repair));
+  const original = DisconSchedule.streets;
+  for (const directory of [true, 'bad', [], new Date(), { 'test city': null }, { 'test city': 'bad' },
+    { 'test city': ['other', 1] }, { 'other city': [null] }]) {
+    DisconSchedule.streets = directory;
+    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response' });
+  }
+  for (const directory of [{ 'other city': ['other'] }, { 'test city': ['other'] }]) {
+    DisconSchedule.streets = directory;
+    assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved' });
+  }
+  DisconSchedule.streets = original;
   delete fixture.data.target;
-  assert.equal(await selectBuilding(input), null);
+  assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved' });
+  for (const patch of [{ result: undefined }, { showUserGroup: 'yes' }, { showCurOutageParam: null },
+    { updateTimestamp: 'bad' }, { updateTimestamp: '19:00 31.02.2026' }, { data: [] }, { data: { other: null } }, { data: { other: [{}] } }]) {
+    const saved = { ...fixture };
+    Object.assign(fixture, patch);
+    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response' });
+    Object.assign(fixture, saved);
+  }
+  fixture.result = false;
+  assert.deepEqual(await selectBuilding(input), { failure: 'unavailable' });
+  fixture.result = true;
   fixture.data.target = repair;
-  window.jQuery.ajax = () => ({ done() { return this; }, fail(callback) { callback(); } });
-  assert.equal(await selectBuilding(input), null);
+  for (const [status, reason, result] of [
+    [undefined, undefined, { failure: 'unknown' }],
+    [403, 'error', { httpStatus: 403 }], [0, 'timeout', { failure: 'lookup_timeout' }],
+    [0, 'error', { httpStatus: 0 }], [0, 'abort', { failure: 'unknown' }], [200, 'parsererror', { failure: 'invalid_response' }],
+  ]) {
+    window.jQuery.ajax = () => ({ done() { return this; }, fail(callback) { callback({ status }, reason); } });
+    assert.deepEqual(await selectBuilding(input), result);
+  }
   window.jQuery.ajax = () => assert.fail('challenge must stop before form submission');
   document.title = 'Access denied';
-  assert.equal(await selectBuilding(input), null);
+  assert.deepEqual(await selectBuilding(input), { failure: 'unknown' });
+  document.title = 'Verify you are human';
+  assert.deepEqual(await selectBuilding(input), { failure: 'access_challenge' });
 });
 
 test('classifies verified subtypes, spelling variants, empty records, and explicit line scopes', () => {
@@ -231,7 +261,7 @@ test('only the bounded read-only job installs Playwright and launches sandboxed 
   assert.match(lookup, /persist-credentials: false/);
   assert.match(lookup, /timeout-minutes: 3/);
   assert.match(lookup, /npm ci --ignore-scripts --include=dev/);
-  assert.match(lookup, /timeout .*observe-address\.js >\/dev\/null 2>&1/);
+  assert.match(lookup, /timeout .*observe-address\.js 3>&1 >\/dev\/null 2>&1/);
   assert.match(lookup, /steps\.address\.outcome == 'success'/);
   assert.doesNotMatch(before + publish, /DTEK_(CITY|STREET|BUILDING)|observe-address\.js/);
   assert.doesNotMatch(lookup, /R2_|SCHEDULE_D1|TOKEN|contents: write/);

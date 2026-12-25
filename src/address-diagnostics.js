@@ -1,0 +1,36 @@
+import { writeSync } from 'node:fs';
+
+const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'forbidden', 'rate_limited',
+  'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
+  'invalid_response', 'unsupported', 'stale', 'internal_error']);
+const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
+
+// Numeric secret masks can reveal matching substrings and invalidate JSON numbers.
+function duration(ms, total) {
+  if (ms < (total ? 5000 : 1000)) return 'fast';
+  if (ms < (total ? 15000 : 5000)) return 'normal';
+  if (ms < (total ? 30000 : 10000)) return 'slow';
+  return 'unusually_slow';
+}
+
+// Construct a new record. Never serialize the input, browser errors or page-supplied strings.
+export function reportAddress(stage, diagnostic, write = writeSync) {
+  try {
+    if (stage !== 'observe' && stage !== 'publish') return;
+    const observing = stage === 'observe';
+    const { status } = diagnostic;
+    const entry = { event: 'address', stage, status: (observing ? capture : publisher).has(status) ? status : 'unknown' };
+    if (observing) {
+      for (const key of ['startup', 'navigation', 'lookup', 'total']) {
+        const value = diagnostic[key + 'Ms'];
+        if (Number.isSafeInteger(value) && value >= 0 && value <= 120_000) entry[key] = duration(value, key === 'total');
+      }
+    }
+    const age = diagnostic.ageMs;
+    if (Number.isSafeInteger(age) && age >= 0 && age <= 86_400_000) {
+      entry.providerAge = age < 300_000 ? 'fresh' : age < 600_000 ? 'aging' : age < 900_000 ? 'near_expiry' : 'stale';
+    }
+    // Only the lookup step has a separate diagnostic descriptor. Its stdout and stderr stay discarded.
+    write(observing ? 3 : 1, JSON.stringify(entry) + '\n');
+  } catch { /* Diagnostics cannot affect the observation or publication. */ }
+}

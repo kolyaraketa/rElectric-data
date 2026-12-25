@@ -25,19 +25,32 @@ function classify(record, updated) {
   if (/^екстренн?і відключення(?: \(аварійне без застосування графіку погодинних відключень\))?$/.test(label)) return 'order';
   if (label === 'аварійні ремонтні роботи') return 'local';
   if (/^стабілізаційне відключення(?: \(згідно графіку погодинних відключень\))?$/.test(label)) return 'stabilization';
-  return null;
+  return 'unsupported';
 }
 
 // Only the exact building selected inside the page reaches this boundary.
-export function addressObservation(body, now) {
-  if (body?.result !== true || body.showCurOutageParam !== true || body.showUserGroup !== true) return null;
+export function addressObservation(body, now, diagnostic = {}) {
+  diagnostic.status = 'invalid_response';
+  const flags = [body?.result, body?.showCurOutageParam, body?.showUserGroup];
+  if (flags.includes(false)) diagnostic.status = 'unavailable';
+  if (!flags.every(flag => flag === true)) return null;
   const updated = kyivMinute(body.updateTimestamp);
-  if (updated == null || updated > now || now - updated >= WINDOW) return null;
+  if (updated == null || updated > now) return null;
+  diagnostic.ageMs = now - updated;
+  if (now - updated >= WINDOW) {
+    diagnostic.status = 'stale';
+    return null;
+  }
   const records = Array.isArray(body.selected) ? body.selected : [body.selected];
   if (!records.length || records.length > 2) return null;
   const kinds = new Set(records.map(record => classify(record, updated)));
   kinds.delete('other');
-  if (kinds.has(null) || !kinds.size || kinds.has('local') && kinds.has('order')) return null;
+  if (kinds.has(null)) return null;
+  if (!kinds.size || kinds.has('unsupported') || kinds.has('local') && kinds.has('order')) {
+    diagnostic.status = 'unsupported';
+    return null;
+  }
+  diagnostic.status = 'ok';
   const kind = ['order', 'local', 'stabilization', 'normal'].find(value => kinds.has(value));
   return [kind, updated, now].join(',');
 }
@@ -63,18 +76,34 @@ export function jobObservation(sample) {
   return sample.replace(/\d/g, digit => CLOCK_DIGITS[digit]);
 }
 
-function nextAddress(prior, input, generation, now) {
+function readObservation(input, now, diagnostic) {
   if (typeof input === 'string' && input.length <= 41 && /^[a-z]+,[A-J]{13},[A-J]{13}$/.test(input)) {
     input = input.replace(/[A-J]/g, digit => CLOCK_DIGITS.indexOf(digit));
   }
+  diagnostic.status = input == null || input === '' ? 'missing_transfer' : 'invalid_transfer';
   const match = observationFields(input);
-  if (match) {
-    const [, category, stamp, received] = match;
+  if (!match) return null;
+  const [, category, stamp, received] = match;
+  const updated = Number(stamp), at = Number(received);
+  if (!(updated % 60_000 === 0 && updated <= at && at <= now)) return null;
+  diagnostic.ageMs = now - updated;
+  if (now - updated >= WINDOW) {
+    diagnostic.status = 'stale';
+    return null;
+  }
+  diagnostic.status = 'deferred';
+  return { category, updated, at };
+}
+
+function nextAddress(prior, observation, generation, now, diagnostic) {
+  if (observation) {
+    const { category, updated, at } = observation;
     const kind = active(category) ? category : 'normal';
-    const updated = Number(stamp), at = Number(received);
     const current = active(prior?.kind) ? prior.kind : 'normal';
-    if (updated % 60_000 === 0 && updated <= at && at <= now && at >= (prior?.at ?? 0) && now - updated < WINDOW
+    diagnostic.status = 'rejected';
+    if (at >= (prior?.at ?? 0)
       && (!prior || updated > prior.updated || updated === prior.updated && current === kind)) {
+      diagnostic.status = 'ok';
       if (!prior || current !== kind) {
         let transition = kind;
         if (kind === 'normal' && current === 'order') transition = 'cancelled';
@@ -88,7 +117,8 @@ function nextAddress(prior, input, generation, now) {
   return prior && prior.kind !== 'normal' && now < prior.at + WINDOW ? { ...prior, supported: false } : prior;
 }
 
-export function withAddress(previous, result, input, now, watermark) {
+export function withAddress(previous, result, input, now, watermark, diagnostic = {}) {
+  const observation = readObservation(input, now, diagnostic);
   if (!result.state.emergency) return result;
   const saved = previous.emergency?.address;
   // Piggyback first adoption on ordinary publication so denied ref creation cannot churn images.
@@ -97,9 +127,10 @@ export function withAddress(previous, result, input, now, watermark) {
   const prior = watermark > saved?.updated ? { ...saved, updated: watermark } : saved;
   // An unavailable clock requires a durable gap boundary, even after notice expiry.
   const gap = watermark === null;
-  const address = gap ? saved && { ...saved, supported: false } : nextAddress(prior, input, previous.generation + 1, now);
+  const address = gap ? saved && { ...saved, supported: false } : nextAddress(prior, observation, previous.generation + 1, now, diagnostic);
   // A restored clock cannot certify observations made during a gap.
   if (suspended && !gap && (!address?.supported || address.updated <= Date.parse(previous.publishedAt))) {
+    if (observation) diagnostic.status = 'rejected';
     if (!saved || !result.changed) return result;
     return { ...result, state: { ...result.state, emergency: { ...result.state.emergency, address: saved } } };
   }

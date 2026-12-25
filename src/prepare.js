@@ -8,6 +8,7 @@ import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
 import { withAddress } from './address.js';
+import { reportAddress } from './address-diagnostics.js';
 
 function describe(result, head, files) {
   const imageObjects = checkImageBudget(files, imageEntries(result.state.images));
@@ -66,8 +67,10 @@ if (mode === 'local' && reference && revision && output) {
       prepared.state = { ...prepared.state, generation: state.generation + 1,
         publishedAt: new Date(Math.max(state.logicalAt, Date.parse(state.publishedAt), timerHorizon)).toISOString() };
     }
+    const diagnostic = {};
     const result = withAddress(state, prepared, mode === 'publish' ? process.env.DTEK_OBSERVATION : null,
-      timerHorizon, publication.clock?.updated);
+      timerHorizon, publication.clock?.updated, diagnostic);
+    if (mode === 'publish') reportAddress('publish', diagnostic);
     const files = render(result.state);
     describe(result, head, files);
     if (mode === 'publish' && result.changed) {

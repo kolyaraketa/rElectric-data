@@ -95,10 +95,13 @@ jobs:
           DTEK_STREET: ${{ secrets.DTEK_STREET }}
           DTEK_BUILDING: ${{ secrets.DTEK_BUILDING }}
         run: |
-          if ! timeout --kill-after=5s 50s node scripts/observe-address.js >/dev/null 2>&1; then
-            echo "::warning::DTEK address observation unavailable"
-            exit 1
+          if timeout --kill-after=5s 50s node scripts/observe-address.js 3>&1 >/dev/null 2>&1; then
+            exit 0
+          elif [ "$?" -eq 124 ]; then
+            echo '{"event":"address","stage":"observe","status":"observation_timeout"}'
           fi
+          echo "::warning::DTEK address observation unavailable"
+          exit 1
 
   publish:
     needs: observe
