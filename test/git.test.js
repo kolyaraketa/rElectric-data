@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { fetchHistory, history, recoverHistory, rows, readPublication, publish, DATA_REF, GUARD_REF } from '../src/git.js';
+import { fetchHistory, history, recoverHistory, rows, readPublication, publish, publishAddressClock, DATA_REF, GUARD_REF } from '../src/git.js';
+import { withScheduleImages } from '../src/schedule-images.js';
+import { hash } from '../src/schedule.js';
+import { withAddress } from '../src/address.js';
 import { advance, render } from '../src/state.js';
 
 function repository(t) {
@@ -21,6 +24,60 @@ function repository(t) {
   git('config', 'user.email', 'tester@example.invalid');
   return { dir, git };
 }
+
+test('guards the address timestamp across restarts and concurrent clock and public updates', t => {
+  const { dir, git } = repository(t);
+  const remote = join(dir, 'remote.git');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  const start = Date.parse('2025-01-01T10:00:00Z');
+  const minute = n => start + n * 60_000;
+  const input = (kind, m) => [kind, minute(m), minute(m)].join(',');
+  const empty = readPublication(dir).state;
+  const row = { revision: 'a'.repeat(40), blob: null, at: new Date(start).toISOString(), json: null };
+  const first = withAddress(empty, advance(empty, [row], start), input('local', 0), start);
+  const base = publish(dir, '', first.state);
+  const prior = readPublication(dir);
+  assert.equal(prior.clock.ref, base);
+  const plan = (p, m, sample) => withAddress(p.state, advance(p.state, [], minute(m)), sample, minute(m), p.clock.updated);
+  const observation = plan(prior, 5, input('local', 5));
+  assert.equal(observation.changed, false);
+  const marker = publishAddressClock(dir, prior, observation.clockUpdate);
+  assert.equal(git('rev-list', '--count', marker), '2');
+  const reader = repository(t);
+  reader.git('remote', 'add', 'origin', remote);
+  const reopened = readPublication(reader.dir);
+  assert.equal(reopened.base, base);
+  assert.deepEqual(reopened.state, first.state);
+  assert.deepEqual(reopened.clock, { ref: marker, updated: minute(5) });
+  assert.equal(plan(reopened, 6, input('normal', 4)).state.emergency.address.kind, 'local');
+  assert.equal(plan(reopened, 6, input('local', 5)).clockUpdate, undefined);
+  assert.throws(() => publishAddressClock(dir, prior, minute(6)), /git push failed/);
+  const stale = plan(prior, 6, input('normal', 4));
+  const heldHead = publish(dir, base, stale.state, undefined, undefined, prior.clock);
+  const held = readPublication(reader.dir);
+  assert.equal(held.base, heldHead);
+  assert.deepEqual(held.clock, reopened.clock);
+  assert.deepEqual(held.state.emergency.address, { ...first.state.emergency.address, supported: false });
+  assert.equal(publish(dir, base, stale.state, undefined, undefined, reopened.clock), heldHead);
+  const competing = plan(reopened, 7, input('normal', 7));
+  assert.throws(() => publish(dir, base, competing.state, undefined, undefined, reopened.clock), /git push failed/);
+  assert.equal(readPublication(dir).base, heldHead);
+  const next = plan(held, 10, input('normal', 10));
+  const head = publish(reader.dir, heldHead, next.state, undefined, undefined, held.clock);
+  assert.throws(() => publishAddressClock(dir, reopened, minute(11)), /git push failed/);
+  const cleared = readPublication(dir);
+  assert.equal(cleared.base, head);
+  assert.equal(cleared.clock.ref, head);
+  assert.equal(cleared.state.emergency.address.kind, 'repaired');
+  const refs = ['refs/heads/address-clock-v1', 'refs/heads/address-clock-v1-guard'];
+  git('--git-dir', remote, 'update-ref', refs[0], marker);
+  assert.equal(readPublication(dir).clock.updated, null);
+  git('--git-dir', remote, 'update-ref', refs[1], marker);
+  assert.equal(readPublication(dir).clock.updated, null);
+  for (const name of refs) git('--git-dir', remote, 'update-ref', '-d', name);
+  assert.equal(readPublication(dir).clock.updated, null);
+});
 
 test('walks pinned first-parent data changes, skips unrelated commits and rejects rewind', t => {
   const { dir, git } = repository(t);
@@ -336,4 +393,185 @@ child.on('close', code => { process.exitCode = code; process.stdin.destroy(); })
   assert.throws(() => readPublication(dir), /tree disagrees with its checkpoint/i);
   for (const ref of [DATA_REF, GUARD_REF]) git('--git-dir', remote, 'update-ref', ref, b, wrongCommit);
   assert.equal(readPublication(dir).base, b);
+});
+
+const clockRefs = ['refs/heads/address-clock-v1', 'refs/heads/address-clock-v1-guard'];
+const start = Date.parse('2026-12-04T08:00:00Z');
+const minute = m => start + m * 60_000;
+const sample = (kind, m) => [kind, minute(m), minute(m)].join(',');
+
+function addressRepo(t) {
+  const { dir, git } = repository(t);
+  const remote = join(dir, 'remote.git');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  const empty = readPublication(dir).state;
+  const row = { revision: 'a'.repeat(40), blob: null, at: new Date(start).toISOString(), json: null };
+  const first = withAddress(empty, advance(empty, [row], start), sample('local', 0), start);
+  const base = publish(dir, '', first.state);
+  const marker = publishAddressClock(dir, readPublication(dir), minute(5));
+  return { dir, git, remote, base, marker };
+}
+
+for (const failure of ['missing', 'split', 'unreadable', 'denied', 'invalid candidate']) {
+  test('publishes schedule and district changes while holding address evidence: ' + failure, async t => {
+    const { dir, git, remote, base, marker } = addressRepo(t);
+    const setRef = (ref, sha) => git('--git-dir', remote, 'update-ref', ref, sha);
+    if (failure === 'missing') for (const ref of clockRefs) git('--git-dir', remote, 'update-ref', '-d', ref);
+    if (failure === 'split') setRef(clockRefs[0], base);
+    if (failure === 'unreadable') for (const ref of clockRefs) git('--git-dir', remote, 'config', '--add', 'uploadpack.hideRefs', ref);
+    const hook = join(remote, 'hooks/pre-receive');
+    if (failure === 'denied') writeFileSync(hook, '#!/bin/sh\nif grep -q address-clock; then exit 1; fi\n', { mode: 0o755 });
+    const { state, clock } = readPublication(dir);
+    const at = new Date(minute(8)).toISOString();
+    const today = Date.parse('2026-12-03T22:00:00Z') / 1000;
+    const text = 'У Бучанському районі діють екстрені відключення.';
+    const row = { revision: 'b'.repeat(40), blob: 'c'.repeat(40), at, json: {
+      regionId: 'kyiv-region', lastUpdated: at, lastUpdateStatus: { status: 'parsed', ok: true, code: 200, at },
+      meta: { schemaVersion: '1.0.0', attentionHash: hash(text) }, attention: { text },
+      fact: { today, update: '04.12.2026 10:08', data: { [today]: { 'GPV6.2': { 12: 'no' } } } },
+    } };
+    const regional = await withScheduleImages(advance(state, [row], minute(8)), minute(8));
+    const result = withAddress(state, regional, sample('normal', 8), minute(8), clock.updated);
+    if (failure === 'invalid candidate') result.state.emergency.address.kind = 'unknown';
+    const head = publish(dir, base, result.state, result.pngs, undefined, clock);
+    const held = readPublication(dir);
+    assert.equal(held.base, head);
+    assert.equal(held.state.addressClock, base);
+    assert.equal(held.state.emergency.address.kind, 'local');
+    assert.equal(held.state.emergency.address.supported, false);
+    assert.equal(held.state.emergency.address.generation, 1);
+    assert.equal(held.state.emergency.bucha.restricted, true);
+    assert.equal(held.state.schedule.source.revision, row.revision);
+    assert.deepEqual(held.state.events.map(e => e.type), ['schedule', 'emergency']);
+    assert.equal(held.damagedImages.size, 0);
+    if (failure === 'denied') writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+    if (failure === 'unreadable') git('--git-dir', remote, 'config', '--unset-all', 'uploadpack.hideRefs');
+    for (const ref of clockRefs) {
+      if (failure !== 'missing' && failure !== 'split') assert.equal(git('--git-dir', remote, 'rev-parse', ref), marker);
+      setRef(ref, marker);
+    }
+    const resumed = readPublication(dir);
+    assert.equal(resumed.clock.updated, minute(5));
+    const plan = m => withAddress(resumed.state, advance(resumed.state, [], minute(10)), sample('normal', m),
+      minute(10), resumed.clock.updated);
+    for (const m of [4, 7]) assert.equal(plan(m).state.emergency.address.kind, 'local');
+    const next = plan(10);
+    publish(dir, head, next.state, next.pngs, undefined, resumed.clock);
+    const recovered = readPublication(dir);
+    assert.equal(recovered.state.emergency.address.kind, 'repaired');
+    assert.equal(recovered.clock.ref, recovered.base);
+    assert.equal(recovered.state.lastDigest, held.state.lastDigest);
+  });
+}
+
+test('quarantines an invalid stored address without trusting a new clearance or relaxing public integrity', t => {
+  const { dir, git, remote, base } = addressRepo(t);
+  const state = readPublication(dir).state;
+  state.emergency.address.updated = 'broken';
+  git('--git-dir', remote, 'read-tree', base);
+  const path = join(dir, 'checkpoint.json');
+  writeFileSync(path, render(state)['checkpoint.json']);
+  const blob = git('--git-dir', remote, 'hash-object', '-w', path);
+  git('--git-dir', remote, 'update-index', '--cacheinfo', '100644', blob, 'checkpoint.json');
+  const tree = git('--git-dir', remote, 'write-tree');
+  const corrupt = git('--git-dir', remote, '-c', 'user.name=Tester', '-c', 'user.email=tester@example.invalid',
+    'commit-tree', tree, '-m', 'bad address');
+  for (const ref of [DATA_REF, GUARD_REF]) git('--git-dir', remote, 'update-ref', ref, corrupt, base);
+  const held = readPublication(dir);
+  assert.equal(held.clock.updated, null);
+  for (const m of [60, 120]) {
+    const pub = readPublication(dir);
+    const next = withAddress(pub.state, advance(pub.state, [], minute(m)), sample('normal', m), minute(m), pub.clock.updated);
+    publish(dir, pub.base, next.state, next.pngs, undefined, pub.clock);
+    const latest = readPublication(dir);
+    assert.equal(latest.state.generation, 1 + m / 60);
+    assert.equal(latest.state.emergency.address, undefined);
+    assert.equal(latest.state.addressClock, corrupt);
+    assert.equal(latest.clock.updated, null);
+  }
+});
+
+test('a denied timestamp-only write fences a later stale recovery even after restart', t => {
+  const { dir, remote, base, marker } = addressRepo(t);
+  const hook = join(remote, 'hooks/pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nif grep -q address-clock; then exit 1; fi\n', { mode: 0o755 });
+  publishAddressClock(dir, readPublication(dir), minute(10));
+  const { state, clock } = readPublication(dir);
+  assert.equal(state.addressClock, base);
+  assert.equal(clock.ref, marker);
+  assert.equal(state.emergency.address.supported, false);
+  assert.equal(withAddress(state, advance(state, [], minute(11)), sample('normal', 9), minute(11), clock.updated)
+    .state.emergency.address.kind, 'local');
+});
+
+test('a missing clock guard after expiry persists the latest gap and fences a delayed clearance on restart', t => {
+  const { dir, git, remote, base, marker } = addressRepo(t);
+  git('--git-dir', remote, 'update-ref', '-d', clockRefs[1]);
+  const poll = (m, kind, stamp = m) => {
+    const { state, base, clock } = readPublication(dir);
+    const plan = withAddress(state, advance(state, [], minute(m)), [kind, minute(stamp), minute(m)].join(','),
+      minute(m), clock.updated);
+    if (plan.changed) publish(dir, base, plan.state, plan.pngs, undefined, clock);
+    return readPublication(dir);
+  };
+  for (const m of [20, 25]) {
+    const held = poll(m, 'local');
+    assert.equal(held.state.addressClock, base);
+    assert.equal(held.state.emergency.address.supported, false);
+    assert.equal(held.state.emergency.address.generation, 1);
+  }
+  git('--git-dir', remote, 'update-ref', clockRefs[1], marker);
+  for (const stale of [20, 23, 25]) assert.equal(poll(30, 'normal', stale).state.emergency.address.kind, 'local');
+  const cleared = poll(30, 'normal');
+  assert.equal(cleared.state.emergency.address.kind, 'repaired');
+  assert.equal(cleared.state.emergency.address.at, minute(30));
+  assert.equal(cleared.clock.ref, cleared.base);
+  const next = publishAddressClock(dir, cleared, minute(35));
+  assert.equal(git('rev-list', '--count', next), '2');
+  assert.equal(readPublication(dir).clock.updated, minute(35));
+  assert.equal(poll(40, 'local', 32).state.emergency.address.kind, 'repaired');
+});
+
+test('denied clock creation does not generate repeated address-only publications or image uploads', async t => {
+  const { dir, git } = repository(t);
+  const remote = join(dir, 'remote.git');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  const today = Date.parse('2026-12-03T22:00:00Z') / 1000;
+  const at = new Date(start).toISOString();
+  const row = { revision: 'a'.repeat(40), blob: 'b'.repeat(40), at, json: {
+    regionId: 'kyiv-region', lastUpdated: at, lastUpdateStatus: { status: 'parsed', ok: true, code: 200, at },
+    meta: { schemaVersion: '1.0.0' }, fact: { today, update: '04.12.2026 10:00',
+      data: { [today]: { 'GPV6.2': { 12: 'no' } } } },
+  } };
+  const hook = join(remote, 'hooks/pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nif grep -q address-clock; then exit 1; fi\n', { mode: 0o755 });
+  let uploads = 0, now = start;
+  t.mock.method(Date, 'now', () => now);
+  const poll = async m => {
+    now = minute(m);
+    const { base, state, clock } = readPublication(dir);
+    const prepared = await withScheduleImages(advance(state, m === 0 ? [row] : [], now), now);
+    const plan = withAddress(state, prepared, sample('normal', m), now, clock?.updated);
+    if (plan.changed) publish(dir, base, plan.state, plan.pngs, () => uploads++, clock);
+    return readPublication(dir);
+  };
+  const first = await poll(0);
+  assert.equal(first.state.emergency.address, undefined);
+  assert.equal(first.state.generation, 1);
+  assert.equal(uploads, 3);
+  for (const m of [5, 10, 15]) await poll(m);
+  assert.equal(readPublication(dir).base, first.base);
+  assert.equal(uploads, 3);
+  writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+  const adopted = await poll(60);
+  assert.equal(adopted.state.emergency.address.kind, 'normal');
+  assert.equal(adopted.clock.ref, adopted.base);
+  assert.equal(adopted.state.generation, 2);
+  assert.equal(uploads, 6);
+  now = minute(65);
+  const refreshed = publishAddressClock(dir, adopted, now);
+  assert.equal(git('rev-list', '--count', refreshed), '2');
+  assert.equal(readPublication(dir).clock.updated, now);
 });

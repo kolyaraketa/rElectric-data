@@ -1,12 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { archivedScheduleReader, checkImageBudget, fetchHistory, history, publish, readPublication, rows } from './git.js';
+import { archivedScheduleReader, checkImageBudget, fetchHistory, history, publish, publishAddressClock, readPublication, rows } from './git.js';
 import { readDeliveryReceipts, resolveDeliveryPlan } from './delivery-receipts.js';
 import { r2ImageUploader } from './image-storage.js';
 import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
+import { withAddress } from './address.js';
 
 function describe(result, head, files) {
   const imageObjects = checkImageBudget(files, imageEntries(result.state.images));
@@ -35,7 +36,8 @@ if (mode === 'local' && reference && revision && output) {
     || process.env.GITHUB_REPOSITORY !== 'kolyaraketa/rElectric-data'
     || process.env.DATA_PUBLICATION_ENABLED !== 'true')) throw new Error('Publication is disabled');
   const repo = process.cwd();
-  const { base, state, damagedImages } = readPublication(repo);
+  const publication = readPublication(repo);
+  const { base, state, damagedImages } = publication;
   if (mode === 'publish' && !base && process.env.ALLOW_DATA_BOOTSTRAP !== 'true') {
     throw new Error('Publication bootstrap requires explicit manual dispatch');
   }
@@ -44,8 +46,8 @@ if (mode === 'local' && reference && revision && output) {
     // Expire silence only through the start of the pinned-head read.
     const timerHorizon = Date.now();
     const { head, metadata } = fetchHistory(work, state.cursor);
-    const updated = advance(state, rows(work, metadata), Date.now(), timerHorizon);
-    const schedule = updated.state.schedule;
+    const regional = advance(state, rows(work, metadata), Date.now(), timerHorizon);
+    const schedule = regional.state.schedule;
     let deliveryPlan = null;
     const deliveryMode = process.env.SCHEDULE_DIFF_DELIVERY_ENABLED ?? '';
     if (!['', 'false', 'true'].includes(deliveryMode)) throw new Error('Invalid schedule diff delivery mode');
@@ -57,13 +59,21 @@ if (mode === 'local' && reference && revision && output) {
       deliveryPlan = await resolveDeliveryPlan(schedule, state.schedule, receipts, known,
         archivedScheduleReader(repo, work, state.streamId));
     }
-    const result = await withScheduleImages(updated, timerHorizon, { damagedImages, deliveryPlan });
+    // A delivery-plan change or image repair must absorb any pending address clock.
+    const prepared = await withScheduleImages(regional, timerHorizon, { damagedImages, deliveryPlan });
+    if (!prepared.changed && prepared.state.images && !state.imageSet) {
+      prepared.changed = true;
+      prepared.state = { ...prepared.state, generation: state.generation + 1,
+        publishedAt: new Date(Math.max(state.logicalAt, Date.parse(state.publishedAt), timerHorizon)).toISOString() };
+    }
+    const result = withAddress(state, prepared, mode === 'publish' ? process.env.DTEK_OBSERVATION : null,
+      timerHorizon, publication.clock?.updated);
     const files = render(result.state);
     describe(result, head, files);
-    if (mode === 'publish' && (result.changed || result.state.images && !state.imageSet)) {
-      const candidate = result.changed ? result.state : { ...result.state, generation: state.generation + 1,
-        publishedAt: new Date(Math.max(state.logicalAt, Date.parse(state.publishedAt), timerHorizon)).toISOString() };
-      console.log('Published ' + publish(repo, base, candidate, result.pngs, r2ImageUploader(process.env)));
+    if (mode === 'publish' && result.changed) {
+      console.log('Published ' + publish(repo, base, result.state, result.pngs, r2ImageUploader(process.env), publication.clock));
+    } else if (mode === 'publish' && result.clockUpdate) {
+      publishAddressClock(repo, publication, result.clockUpdate, timerHorizon, r2ImageUploader(process.env));
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

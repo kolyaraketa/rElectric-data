@@ -7,12 +7,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { REGION, advance, emptyState, oid, render } from './state.js';
-import { digestAt, validateCheckpoint } from './checkpoint.js';
+import { validAddress } from './address.js';
+import { digestAt, validAddressCheckpoint, validateCheckpoint } from './checkpoint.js';
 
 export const UPSTREAM = 'https://github.com/uapowerguardkit/outage-data-ua.git';
 export const SOURCE_PATH = 'data/kyiv-region.json';
 export const DATA_REF = 'refs/heads/prepared-data-v1';
 export const GUARD_REF = 'refs/heads/prepared-data-v1-guard';
+const CLOCK_REFS = ['refs/heads/address-clock-v1', 'refs/heads/address-clock-v1-guard'];
 export const MAX_HISTORY = 4096;
 const MAX_BLOB = 1024 * 1024;
 const INITIAL_COMMIT = '4d06de4f01065776bbe0d81cdf14aec905b5348c';
@@ -288,15 +290,82 @@ export function archivedScheduleReader(repo, upstreamRepo, streamId) {
   };
 }
 
-function publicationBase(repo) {
-  const listing = git(repo, ['ls-remote', '--refs', 'origin', DATA_REF, GUARD_REF]);
-  if (!listing) return '';
+function publicationRefs(repo) {
+  const args = ['ls-remote', '--refs', 'origin', DATA_REF, GUARD_REF];
+  let listing, unavailable = false;
+  try {
+    listing = git(repo, [...args, ...CLOCK_REFS], { timeout: 15_000 });
+  } catch {
+    unavailable = true;
+    listing = git(repo, args);
+  }
   const refs = new Map(listing.split('\n').map(line => line.split('\t').reverse()));
-  const base = refs.get(DATA_REF);
-  if (!oid(base) || refs.size !== 2 || refs.get(GUARD_REF) !== base) {
+  const base = refs.get(DATA_REF) ?? '';
+  if (base && !oid(base) || (refs.get(GUARD_REF) ?? '') !== base) {
     throw new Error('Publication refs disagree; recover from the guarded checkpoint');
   }
-  return base;
+  const clock = refs.get(CLOCK_REFS[0]) ?? '';
+  if (unavailable || (refs.get(CLOCK_REFS[1]) ?? '') !== clock || clock && !oid(clock)) return { base, clock: null };
+  return { base, clock };
+}
+
+function commitIdentity(stamp) {
+  return { GIT_AUTHOR_DATE: stamp, GIT_COMMITTER_DATE: stamp,
+    GIT_AUTHOR_NAME: 'rElectric Data', GIT_AUTHOR_EMAIL: 'actions@users.noreply.github.com',
+    GIT_COMMITTER_NAME: 'rElectric Data', GIT_COMMITTER_EMAIL: 'actions@users.noreply.github.com' };
+}
+
+function pushPublication(repo, base, clock, commit, nextClock) {
+  const updates = [];
+  if (commit !== base) for (const ref of [DATA_REF, GUARD_REF]) updates.push([ref, base, commit]);
+  if (nextClock) for (const ref of CLOCK_REFS) updates.push([ref, clock, nextClock]);
+  try {
+    git(repo, ['push', '--atomic', '--porcelain',
+      ...updates.map(([ref, old]) => '--force-with-lease=' + ref + ':' + old),
+      'origin', ...updates.map(([ref, , next]) => next + ':' + ref)], nextClock ? { timeout: 20_000 } : {});
+    return true;
+  } catch (error) {
+    // A lost acknowledgement succeeds only for the exact transaction.
+    let actual;
+    try { actual = publicationRefs(repo); } catch { /* Preserve the push error. */ }
+    if (actual?.base === commit && (!nextClock || actual.clock === nextClock)) return true;
+    // The public lease still fences a retry without the optional clock transaction.
+    if (nextClock && actual?.base === base && (commit !== base || actual.clock === clock || !actual.clock)) return false;
+    throw error;
+  }
+}
+
+function validClockUpdate(address, updated) {
+  return !!address && Number.isSafeInteger(updated) && updated % 60_000 === 0
+    && updated > address.updated && updated <= Date.now();
+}
+
+export function publishAddressClock(repo, { base, state, clock }, updated, now = updated, uploadImage) {
+  if (state.addressClock !== true || !oid(base) || !oid(clock?.ref) || updated <= clock.updated
+    || !validClockUpdate(state.emergency.address, updated)) throw new Error('Invalid address clock advance');
+  // Reuse the immutable tree and parent only the current publication. History stays bounded.
+  const next = git(repo, ['commit-tree', base + '^{tree}', '-p', base, '-m', 'Address clock ' + updated],
+    { env: commitIdentity(new Date(updated).toISOString()) });
+  if (pushPublication(repo, base, clock.ref, base, next)) return next;
+  // Fence the unpersisted time before accepting a later clearance.
+  const publishedAt = new Date(Math.max(now, updated, Date.parse(state.publishedAt))).toISOString();
+  return publish(repo, base, { ...state, generation: state.generation + 1, publishedAt }, undefined, uploadImage, { updated: null });
+}
+
+function holdAddress(state, previous, base) {
+  console.warn('DTEK address monitoring suspended. Check the address checkpoint and clock refs.');
+  const held = { ...state, emergency: { ...state.emergency } };
+  delete held.emergency.address;
+  delete held.addressClock;
+  const saved = previous?.emergency?.address;
+  if (saved && validAddress(saved, previous.generation, Date.parse(previous.publishedAt))) {
+    held.emergency.address = { ...saved, supported: false };
+  }
+  // Keep the last public anchor across subsequent schedule generations. Never recreate a lost clock.
+  if (state === previous || previous?.addressClock !== undefined || saved !== undefined) {
+    held.addressClock = oid(previous.addressClock) ? previous.addressClock : base;
+  }
+  return held;
 }
 
 function readCheckpoint(repo, base) {
@@ -307,8 +376,13 @@ function readCheckpoint(repo, base) {
   } catch {
     throw new Error('Invalid publication checkpoint');
   }
+  const original = state;
+  const invalid = state?.emergency && !validAddressCheckpoint(state);
+  if (invalid) state = holdAddress(state, state, base);
   validateCheckpoint(state);
-  return state;
+  const { damagedImages, addressMismatch } = verifyPublicationTree(repo, base, original);
+  if (addressMismatch && !invalid) state = holdAddress(state, state, base);
+  return { state, damagedImages, invalid: invalid || addressMismatch };
 }
 
 function damagedBlobs(repo, ids) {
@@ -349,7 +423,9 @@ function damagedBlobs(repo, ids) {
 }
 
 function verifyPublicationTree(repo, base, state) {
-  const expected = new Map(Object.entries(render(state)).map(([path, bytes]) => [path, blobId(bytes)]));
+  let addressMismatch = false;
+  const files = render(state);
+  const expected = new Map(Object.entries(files).map(([path, bytes]) => [path, blobId(bytes)]));
   const images = new Map(imageEntries(state.images).map(([path, image]) => [path, image.blob]));
   const confirmed = new Set();
   const damaged = new Set();
@@ -363,26 +439,70 @@ function verifyPublicationTree(repo, base, state) {
       else damaged.add(wanted);
       images.delete(path);
     } else {
-      if (!regular || expected.get(path) !== blob) throw new Error('Publication tree disagrees with its checkpoint');
+      if (!regular || expected.get(path) !== blob) {
+        if (!regular || !['v1/snapshot.json', 'v1/emergency.json'].includes(path)
+          || !onlyAddressDiffers(repo, blob, files[path], path)) throw new Error('Publication tree disagrees with its checkpoint');
+        addressMismatch = true;
+      }
       expected.delete(path);
     }
   }
   if (expected.size) throw new Error('Publication tree disagrees with its checkpoint');
-  return new Set([...damaged, ...images.values(), ...damagedBlobs(repo, confirmed)]);
+  const damagedImages = new Set([...damaged, ...images.values(), ...damagedBlobs(repo, confirmed)]);
+  return { damagedImages, addressMismatch };
+}
+
+function onlyAddressDiffers(repo, blob, expected, path) {
+  try {
+    const raw = git(repo, ['cat-file', 'blob', blob], { maxBuffer: 32 * 1024, binary: true });
+    const actual = JSON.parse(raw);
+    const wanted = JSON.parse(expected);
+    if (JSON.stringify(actual) + '\n' !== raw.toString()) return false;
+    for (const doc of [actual, wanted]) delete (path === 'v1/snapshot.json' ? doc.emergency : doc).address;
+    return JSON.stringify(actual) === JSON.stringify(wanted);
+  } catch {
+    return false;
+  }
+}
+
+function readClock(repo, base, ref, state) {
+  if (!state.addressClock && ref === '') return undefined;
+  const anchor = oid(state.addressClock) ? state.addressClock : base;
+  const address = state.emergency.address;
+  if (state.addressClock && address && ref) {
+    if (ref === anchor) return { ref, updated: address.updated };
+    try {
+      const message = git(repo, ['show', '-s', '--no-notes', '--format=%T%n%P%n%B', ref]);
+      const match = /^([0-9a-f]{40})\n([0-9a-f]{40})\nAddress clock (\d{13})$/.exec(message);
+      if (match && match[2] === anchor && match[1] === git(repo, ['rev-parse', anchor + '^{tree}'])
+        && validClockUpdate(address, Number(match[3]))) return { ref, updated: Number(match[3]) };
+    } catch { /* The optional clock object may be inaccessible. */ }
+  }
+  console.warn('DTEK address clock unavailable. Address transitions disabled.');
+  return { updated: null };
 }
 
 export function readPublication(repo) {
-  const base = publicationBase(repo);
-  if (!base) return { base, state: emptyState(randomUUID()), damagedImages: new Set() };
+  let { base, clock: ref } = publicationRefs(repo);
+  if (!base) return { base, state: emptyState(randomUUID()), damagedImages: new Set(),
+    clock: ref === '' ? undefined : { updated: null } };
+  const args = ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', base];
   try {
-    git(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', base]);
+    if (ref && ref !== base) {
+      try { git(repo, [...args, ref], { timeout: 15_000 }); }
+      catch {
+        ref = null;
+        git(repo, args);
+      }
+    } else git(repo, args);
   } catch (cause) {
     throw new Error(`Cannot fetch guarded publication ${base} from origin. Verify origin and retry from a clean checkout. `
       + 'If remote objects are missing, ask the repository administrator to restore the exact objects from a verified copy '
       + 'or contact GitHub Support. Keep both publication refs in place.', { cause });
   }
-  const state = readCheckpoint(repo, base);
-  return { base, state, damagedImages: verifyPublicationTree(repo, base, state) };
+  const { state, damagedImages, invalid } = readCheckpoint(repo, base);
+  const clock = invalid ? { updated: null } : readClock(repo, base, ref, state);
+  return { base, state, clock, damagedImages };
 }
 
 export function checkImageBudget(files, images) {
@@ -396,22 +516,34 @@ export function checkImageBudget(files, images) {
   return count;
 }
 
-export function publish(repo, base, state, pngs = new Map(), uploadImage) {
+export function publish(repo, base, state, pngs = new Map(), uploadImage, clock) {
   if (uploadImage && state.images) state = { ...state, imageSet: `${Date.parse(state.publishedAt)}/${randomUUID()}` };
-  validateCheckpoint(state);
   if (state.schedule && !state.images) throw new Error('Missing schedule PNGs');
   let previous;
   let damaged;
   if (base !== '') {
     if (!oid(base)) throw new Error('Invalid publication base');
-    previous = readCheckpoint(repo, base);
+    const prior = readCheckpoint(repo, base);
+    previous = prior.state;
+    damaged = prior.damagedImages;
+    if (prior.invalid) clock = { updated: null };
+  }
+  const address = state.emergency?.address;
+  if (!validAddressCheckpoint(state) || clock?.updated === null || previous?.addressClock && (
+    state.addressClock !== true || !oid(clock?.ref) || !Number.isSafeInteger(clock.updated)
+    || !previous.emergency.address || address.updated < clock.updated
+    || address.updated === clock.updated && address.kind !== previous.emergency.address.kind
+    || oid(previous.addressClock) && address.updated <= Date.parse(previous.publishedAt))) {
+    state = holdAddress(state, previous, base);
+  }
+  validateCheckpoint(state);
+  if (previous) {
     const anchor = digestAt({ ...state, firstId: state.events[0]?.id ?? null }, previous.lastId);
     if (state.streamId !== previous.streamId || state.generation !== previous.generation + 1
       || state.lastId < previous.lastId || state.logicalAt < previous.logicalAt
       || state.publishedAt < previous.publishedAt || anchor != null && anchor !== previous.lastDigest) {
       throw new Error('Invalid publication continuation');
     }
-    damaged = verifyPublicationTree(repo, base, previous);
   } else if (state.generation !== 1) {
     throw new Error('Invalid publication bootstrap');
   }
@@ -433,9 +565,7 @@ export function publish(repo, base, state, pngs = new Map(), uploadImage) {
   }
   const stamp = state.publishedAt;
   const scratch = mkdtempSync(join(tmpdir(), 'prepared-index-'));
-  const env = { GIT_INDEX_FILE: join(scratch, 'index'), GIT_AUTHOR_DATE: stamp, GIT_COMMITTER_DATE: stamp,
-    GIT_AUTHOR_NAME: 'rElectric Data', GIT_AUTHOR_EMAIL: 'actions@users.noreply.github.com',
-    GIT_COMMITTER_NAME: 'rElectric Data', GIT_COMMITTER_EMAIL: 'actions@users.noreply.github.com' };
+  const env = { GIT_INDEX_FILE: join(scratch, 'index'), ...commitIdentity(stamp) };
   try {
     for (const input of fresh.values()) git(repo, ['hash-object', '-w', '--stdin'], { input });
     if (damagedBlobs(repo, new Set(fresh.keys())).size) throw new Error('Could not store schedule PNG blob');
@@ -448,27 +578,23 @@ export function publish(repo, base, state, pngs = new Map(), uploadImage) {
       // A publisher that outlives the protected window cannot expose swept keys.
       if (Date.now() - Date.parse(stamp) >= 10 * 60_000) throw new Error('Schedule R2 publication window elapsed');
     }
-    const entries = Object.entries(files).map(([path, input]) => {
-      const blob = git(repo, ['hash-object', '-w', '--stdin'], { input });
-      return `100644 ${blob}\t${path}\n`;
-    });
-    for (const [path, { blob }] of images) entries.push(`100644 ${blob}\t${path}\n`);
-    git(repo, ['update-index', '--index-info'], { input: entries.join(''), env });
-    const tree = git(repo, ['write-tree'], { env });
-    const commit = git(repo, ['commit-tree', tree, '-m', 'Publish prepared data v1'], { env });
-    try {
-      git(repo, ['push', '--atomic', '--porcelain', `--force-with-lease=${DATA_REF}:${base}`,
-        `--force-with-lease=${GUARD_REF}:${base}`, 'origin', `${commit}:${DATA_REF}`, `${commit}:${GUARD_REF}`]);
-    } catch (error) {
-      let accepted = false;
-      try {
-        accepted = publicationBase(repo) === commit;
-      } catch {
-        // The retry must reread the remote before building another transaction.
-      }
-      if (!accepted) throw error;
+    function commitTree(contents) {
+      const entries = Object.entries(contents).map(([path, input]) => {
+        const blob = git(repo, ['hash-object', '-w', '--stdin'], { input });
+        return `100644 ${blob}\t${path}\n`;
+      });
+      for (const [path, { blob }] of images) entries.push(`100644 ${blob}\t${path}\n`);
+      git(repo, ['update-index', '--index-info'], { input: entries.join(''), env });
+      const tree = git(repo, ['write-tree'], { env });
+      return git(repo, ['commit-tree', tree, '-m', 'Publish prepared data v1'], { env });
     }
-    return commit;
+    const commit = commitTree(files);
+    if (pushPublication(repo, base, clock?.ref ?? '', commit, state.addressClock === true ? commit : '')) return commit;
+    const held = holdAddress(state, previous, base);
+    validateCheckpoint(held);
+    const fallback = commitTree(render(held));
+    pushPublication(repo, base, '', fallback, '');
+    return fallback;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

@@ -429,6 +429,7 @@ test('credentialed publication checks the exact branch ref before checkout', () 
     "vars.ENABLE_DATA_PUBLICATION == 'true'",
     "github.event_name == 'workflow_dispatch'",
     "inputs.publish",
+    "!cancelled()",
   ].join(' && '));
 
   const firstStep = job.match(/\n    steps:\n      - ([\s\S]*?)\n      - uses: actions\/checkout@/)?.[1];

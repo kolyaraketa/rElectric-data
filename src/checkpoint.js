@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validBuchaCheckpoint } from './bucha.js';
+import { validAddress } from './address.js';
 import { DISTRICTS } from './emergency.js';
 import { GROUPS, hash, validScheduleUpdate } from './schedule.js';
 import { slotsFor } from './schedule-chart.js';
@@ -142,6 +143,13 @@ function validImages(state, schedules) {
   return validImageInputs(state.schedule, images);
 }
 
+export function validAddressCheckpoint(state) {
+  const address = state.emergency?.address;
+  return validAddress(address, state.generation, isoMillis(state.publishedAt))
+    && (state.addressClock === undefined || state.addressClock === true && !!address
+      || oid(state.addressClock) && !address?.supported);
+}
+
 function validate(state) {
   const published = isoMillis(state?.publishedAt);
   if (state?.version !== 1 || !positive(state.generation) || published == null || !oid(state.cursor)
@@ -161,6 +169,7 @@ function validate(state) {
     || operationalHash(state.emergency.confirmed) !== operationalHash(state.confirmed)
     || !statuses.has(state.emergency.evidence)
     || !validBuchaCheckpoint(state, published)
+    || !validAddressCheckpoint(state)
     || state.emergency.validUntil != null && !(isoMillis(state.emergency.validUntil) > published)
     || (state.schedule == null ? state.order != null || state.scheduleVerification != null
       : !validSchedule(state.schedule) || !day(state.order?.day) || state.order.day !== state.schedule.dates[0]
