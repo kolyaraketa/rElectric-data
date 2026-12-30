@@ -575,3 +575,56 @@ test('denied clock creation does not generate repeated address-only publications
   assert.equal(git('rev-list', '--count', refreshed), '2');
   assert.equal(readPublication(dir).clock.updated, now);
 });
+
+test('the publisher confirms channel updates only after guarded success and replays without another generation', t => {
+  const upstream = repository(t);
+  mkdirSync(join(upstream.dir, 'data'));
+  writeFileSync(join(upstream.dir, 'data/kyiv-region.json'), '{}');
+  upstream.git('add', 'data');
+  upstream.git('commit', '-qm', 'fixture');
+  const { dir, git } = repository(t);
+  git('init', '-q', '--bare', 'remote.git');
+  git('remote', 'add', 'origin', join(dir, 'remote.git'));
+  const hook = join(dir, 'remote.git/hooks/pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const mock = join(dir, 'offline.mjs');
+  const date = Math.floor(Date.now() / 1000);
+  writeFileSync(mock, `
+    globalThis.fetch = async (url, init) => {
+      if (!url.endsWith('/getUpdates')) throw Error('Unexpected request');
+      const { offset } = JSON.parse(init.body);
+      console.log(offset ? 'Confirmed ' + offset : 'Polled');
+      return Response.json({ ok: true, result: offset ? [] : [{ update_id: 72, channel_post: {
+        chat: { id: -1001234567890, type: 'channel', username: 'dtek_ua' },
+        message_id: 5002, date: ${date}, text: 'Київщина: тривають екстрені відключення',
+      } }] });
+    };
+  `);
+  const run = () => spawnSync(process.execPath, ['--import', mock,
+    fileURLToPath(new URL('../src/prepare.js', import.meta.url)), 'publish'], {
+    cwd: dir, encoding: 'utf8', timeout: 30000,
+    env: { PATH: process.env.PATH, GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'url.' + pathToFileURL(upstream.dir).href + '.insteadOf',
+      GIT_CONFIG_VALUE_0: 'https://github.com/uapowerguardkit/outage-data-ua.git',
+      GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'kolyaraketa/rElectric-data',
+      DATA_PUBLICATION_ENABLED: 'true', ALLOW_DATA_BOOTSTRAP: 'true',
+      REGIONAL_BOT_TOKEN: '123456:offline_reader_only', DTEK_CHANNEL_ID: '-1001234567890',
+      R2_ACCOUNT_ID: '0'.repeat(32), R2_IMAGE_BUCKET: 'test', R2_IMAGE_ACCESS_KEY_ID: 'fixture', R2_IMAGE_SECRET_ACCESS_KEY: 'fixture' },
+  });
+  const failed = run();
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stdout, /Polled/);
+  assert.doesNotMatch(failed.stdout, /Confirmed/);
+  assert.match(failed.stderr, /git push failed/);
+  assert.equal(readPublication(dir).base, '');
+  writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+  const success = run();
+  assert.equal(success.status, 0, success.stderr);
+  assert.match(success.stdout, /Published [a-f0-9]{40}\nConfirmed 73/);
+  const saved = readPublication(dir);
+  assert.equal(saved.state.emergency.regional.dtek, 5002);
+  const replay = run();
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.match(replay.stdout, /Confirmed 73/);
+  assert.equal(readPublication(dir).base, saved.base);
+});

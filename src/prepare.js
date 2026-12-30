@@ -8,6 +8,7 @@ import { imageEntries, withScheduleImages } from './schedule-images.js';
 import { advance, emptyState, render } from './state.js';
 import { isoMillis } from './time.js';
 import { withAddress } from './address.js';
+import { readRegionalUpdates } from './regional-updates.js';
 import { reportAddress } from './address-diagnostics.js';
 
 function describe(result, head, files) {
@@ -36,6 +37,8 @@ if (mode === 'local' && reference && revision && output) {
   if (mode === 'publish' && (process.env.GITHUB_ACTIONS !== 'true'
     || process.env.GITHUB_REPOSITORY !== 'kolyaraketa/rElectric-data'
     || process.env.DATA_PUBLICATION_ENABLED !== 'true')) throw new Error('Publication is disabled');
+  const { REGIONAL_BOT_TOKEN, DTEK_CHANNEL_ID, UKRENERGO_CHANNEL_ID } = process.env;
+  delete process.env.REGIONAL_BOT_TOKEN;
   const repo = process.cwd();
   const publication = readPublication(repo);
   const { base, state, damagedImages } = publication;
@@ -44,10 +47,12 @@ if (mode === 'local' && reference && revision && output) {
   }
   const work = mkdtempSync(join(tmpdir(), 'prepared-upstream-'));
   try {
+    const updates = mode === 'publish'
+      ? await readRegionalUpdates({ REGIONAL_BOT_TOKEN, DTEK_CHANNEL_ID, UKRENERGO_CHANNEL_ID }) : {};
     // Expire silence only through the start of the pinned-head read.
     const timerHorizon = Date.now();
     const { head, metadata } = fetchHistory(work, state.cursor);
-    const regional = advance(state, rows(work, metadata), Date.now(), timerHorizon);
+    const regional = advance(state, rows(work, metadata), Date.now(), timerHorizon, updates.announcements);
     const schedule = regional.state.schedule;
     let deliveryPlan = null;
     const deliveryMode = process.env.SCHEDULE_DIFF_DELIVERY_ENABLED ?? '';
@@ -78,6 +83,7 @@ if (mode === 'local' && reference && revision && output) {
     } else if (mode === 'publish' && result.clockUpdate) {
       publishAddressClock(repo, publication, result.clockUpdate, timerHorizon, r2ImageUploader(process.env));
     }
+    await updates.acknowledge?.();
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

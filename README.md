@@ -6,7 +6,7 @@ This Node.js 24 producer prepares Kyiv Oblast schedules, emergency projections a
 
 1. A single external [Apps Script trigger](scheduler/Code.gs) dispatches [prepare.yml](.github/workflows/prepare.yml) on `main` every five minutes with `publish=true` and `bootstrap=false`.
 2. The read-only `observe` job runs a sandboxed browser for the configured building. Only a category and two clocks can reach `publish`. A missing, failed or invalid lookup supplies no evidence. Ordinary preparation waits for the job but can continue after failure.
-3. The publisher tests the checkout, reads the guarded checkpoint and upstream history, and independently updates the schedule, Bucha district projection and building projection. It uses read-only D1 receipt data for chart comparisons. It uploads distinct PNGs to private R2 and verifies them before committing public changes.
+3. The publisher tests the checkout, reads the guarded checkpoint and upstream history, and independently updates the schedule, Bucha district projection, building projection and [optional authorized regional announcements](CLAUDE.md#regional-announcements). It uses read-only D1 receipt data for chart comparisons. It uploads distinct PNGs to private R2 and verifies them before committing public changes.
 4. The Worker reads a pinned snapshot and selects `address` for GPV6.2. GPV1.2 alone does not qualify. The Worker can explicitly switch to `district` for rollback. Never infer physical restoration from an emergency recovery.
 
 | Operational branches | Purpose |

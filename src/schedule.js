@@ -13,10 +13,15 @@ export function validScheduleUpdate(updated, day, asOf) {
     && isoMillis(updated + 'Z') != null && updated.slice(0, 10) <= day && updated <= kyivWall(asOf + 300_000);
 }
 
-export function scheduleOrder(fact, asOf, previous) {
+export function scheduleOrder(fact, asOf, previous, fallbackObserved = null) {
   const day = dateFromEpoch(fact?.today);
   if (!day || day > kyivDate(asOf) || previous && day < previous.day) return null;
   const value = fact.update;
+  if (fallbackObserved !== null) {
+    if (value != null && value !== '' || day !== kyivDate(asOf) || day !== kyivDate(fallbackObserved)) return null;
+    // Preserve the same-day primary watermark without attributing it to the fallback.
+    return { day, updated: day === previous?.day ? previous.updated : null };
+  }
   if (value == null || value === '') return previous ? null : { day, updated: null };
   const match = typeof value === 'string' && /^(\d\d)\.(\d\d)\.(20\d\d) (\d\d:\d\d)(?::(\d\d))?$/.exec(value);
   if (!match) return null;
@@ -43,7 +48,7 @@ function normalizeHours(hours) {
   return { intervals, complete };
 }
 
-export function normalizeSchedule(fact) {
+export function normalizeSchedule(fact, fallback = false) {
   const day = dateFromEpoch(fact.today);
   const dates = [day, nextDay(day)];
   const data = fact.data;
@@ -52,6 +57,9 @@ export function normalizeSchedule(fact) {
   const keys = [String(fact.today), tomorrow].map(ts => ts != null && Object.hasOwn(data, ts) ? ts : null);
   if (keys.every(ts => ts == null)) return null;
   const dayData = keys.map(ts => ts == null ? null : data[ts]);
+  if (fallback && (!keys[0] || Object.keys(data).length !== keys.filter(Boolean).length
+    || keys.some((ts, i) => ts && (kyivWall(Number(ts) * 1000) !== dates[i] + 'T00:00:00'
+      || Object.keys(dayData[i] ?? {}).length !== GROUPS.length)))) return null;
   if (keys.some((ts, i) => ts != null && (!record(dayData[i]) || GROUPS.some(group =>
     Object.hasOwn(dayData[i], group) && !hourMap(dayData[i][group]))))) return null;
   const boundary = boundaryResolver();
@@ -77,6 +85,7 @@ export function normalizeSchedule(fact) {
     const content = { intervals, complete: days.map(day => day.complete), forecastValid, forecast };
     return [group, { hash: hash(JSON.stringify([dates, content])), ...content }];
   }));
+  if (fallback && Object.values(groups).some(group => keys.some((ts, i) => ts && !group.complete[i]))) return null;
   const any = dayData.map((data, i) => data == null ? null : GROUPS.some(group => groups[group].intervals[i]?.length));
   return { hash: hash(JSON.stringify([dates, any, GROUPS.map(group => groups[group].hash)])), dates, any, groups };
 }

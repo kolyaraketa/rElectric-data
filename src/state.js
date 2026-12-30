@@ -1,3 +1,4 @@
+import { nextRegional } from './regional.js';
 import { classify, classifyBucha, DISTRICTS } from './emergency.js';
 import { buchaView, observeBucha, seedBucha } from './bucha.js';
 import { GROUPS, hash, normalizeSchedule, scheduleOrder } from './schedule.js';
@@ -69,21 +70,29 @@ function publishEvidence(state, at) {
   const bucha = buchaView(state.bucha, decision.bucha, state.notice?.observed + FRESH_MS, at, previous?.bucha);
   const deadlineChanged = until !== priorUntil && (until == null || priorUntil == null || at >= priorUntil
     || until < priorUntil || until - priorUntil >= REFRESH_MS);
-  if (previous?.hash === hash && previous.evidence === decision.evidence && !deadlineChanged
+  const indicator = state.notice?.indicator ?? previous?.indicator;
+  if (indicator?.revision === previous?.indicator?.revision && previous?.hash === hash && previous.evidence === decision.evidence && !deadlineChanged
     && districtsHash(previous.confirmed) === districtsHash(state.confirmed)
     && JSON.stringify(previous.bucha) === JSON.stringify(bucha)) return false;
   state.emergency = { hash, districts: decision.districts, confirmed: { ...state.confirmed }, evidence: decision.evidence,
-    validUntil: until == null ? null : iso(until), source: state.notice?.source ?? null, bucha };
+    validUntil: until == null ? null : iso(until), source: state.notice?.source ?? null, bucha,
+    ...(indicator && { indicator }) };
   return true;
 }
 
 function acceptSchedule(state, row, order, observed) {
-  const schedule = order && normalizeSchedule(row.json.fact);
+  if (!order) return false;
+  const { meta, fact } = row.json;
+  const fallback = meta.fallback === true;
+  if (fallback && (meta.emergency != null && typeof meta.emergency !== 'boolean' || !oid(row.blob))) return false;
+  const schedule = normalizeSchedule(fact, fallback);
   if (!schedule) return false;
+  const emergency = fallback ? meta.emergency ?? null : meta.emergency === true ? true : undefined;
   state.order = order;
   const { revision, blob, json } = row;
   const verified = { revision, blob, observedAt: iso(observed) };
-  if (state.schedule?.hash === schedule.hash) {
+  if (state.schedule?.hash === schedule.hash && !!state.schedule.source.fallback === fallback
+    && state.schedule.source.emergency === emergency) {
     if (observed - isoMillis(state.scheduleVerification.observedAt) < REFRESH_MS) return false;
     state.scheduleVerification = verified;
     return true;
@@ -96,7 +105,8 @@ function acceptSchedule(state, row, order, observed) {
       ? [[group, date]] : [];
   }));
   const contentHash = digest(json.meta.contentHash) ? json.meta.contentHash : null;
-  state.schedule = { ...schedule, source: { ...verified, updateKyiv: order.updated, contentHash } };
+  state.schedule = { ...schedule, source: { ...verified, updateKyiv: fallback ? null : order.updated, contentHash,
+    ...(fallback && { fallback: true }), ...(emergency !== undefined && { emergency }) } };
   state.scheduleVerification = verified;
   append(state, { type: 'schedule', revision, at: iso(state.logicalAt), hash: schedule.hash, groups,
     ...(withdrawals.length ? { withdrawals } : {}) }, state.schedule);
@@ -124,8 +134,15 @@ function observe(state, row, at) {
   const anchor = stored?.at ?? observed;
   const evidence = !body ? (blob == null ? 'missing' : 'invalid') : !parsed ? 'failed' : text ? 'invalid' : 'missing';
   const buchaAnchor = state.bucha.anchors.find(item => item.hash === attentionHash)?.at ?? observed;
-  state.notice = { observed, anchor, buchaAnchor, text: attentionHash ? text : null, evidence, source };
-  const changed = acceptSchedule(state, row, parsed ? scheduleOrder(json.fact, at, state.order) : null, observed);
+  // A valid restriction can postdate the throttled schedule verification, even on a rejected schedule.
+  let indicator = state.notice?.indicator ?? state.emergency?.indicator;
+  if (parsed && oid(blob) && typeof json.meta.emergency === 'boolean'
+    && (json.meta.emergency || indicator?.active) && revision !== indicator?.revision)
+    indicator = { active: json.meta.emergency, revision, blob, observedAt: source.observedAt };
+  state.notice = { observed, anchor, buchaAnchor, text: attentionHash ? text : null, evidence, source,
+    ...(indicator && { indicator }) };
+  const order = parsed && scheduleOrder(json.fact, at, state.order, json.meta.fallback === true ? observed : null);
+  const changed = acceptSchedule(state, row, order, observed);
 
   if (!attentionHash) return changed;
   const decision = decisionAt(state.notice, at);
@@ -157,7 +174,7 @@ function observe(state, row, at) {
   return changed || buchaChanged || changes.length > 0 || timeScoped && !stored;
 }
 
-export function advance(previous, observations, now, timerHorizon = now) {
+export function advance(previous, observations, now, timerHorizon = now, announcements) {
   if (!Number.isFinite(now) || !Number.isFinite(timerHorizon) || timerHorizon > now) throw new Error('Invalid evaluation clock');
   const state = structuredClone(previous);
   state.bucha ??= seedBucha(previous.confirmed.bucha, previous.notice?.text
@@ -187,7 +204,12 @@ export function advance(previous, observations, now, timerHorizon = now) {
   }
   if (!state.cursor) return { changed: false, state: previous };
   const at = Math.max(state.logicalAt, timerHorizon, isoMillis(previous.publishedAt) ?? 0);
-  changed = publishEvidence(state, at) || changed;
+  const prior = state.emergency?.regional;
+  const history = state.regionalHistory ?? {};
+  const regional = nextRegional(prior, announcements, state.generation + 1, at, history);
+  if (regional !== prior) state.regionalHistory = history;
+  changed = publishEvidence(state, at) || regional !== prior || changed;
+  if (regional) state.emergency.regional = regional;
   changed ||= count >= CHECKPOINT_EVERY || previous.cursor == null || at - isoMillis(previous.publishedAt) >= HEARTBEAT_MS;
   if (!changed) return { changed, state: previous };
   delete state.imageSet;

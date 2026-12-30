@@ -65,6 +65,24 @@ test('reuses unchanged variants on a duplicate, heartbeat, and one group’s upd
   for (const path of [plain, changes, ...matrixPaths.slice(2)]) assert.deepEqual(after.get(path), before.get(path));
 });
 
+test('regional-only changes reuse schedule images and leave the event chain unchanged', async () => {
+  const initial = await prepare(emptyState(), [observation('a', when)], when);
+  const now = when + 60_000;
+  const post = { id: 1, source: 'dtek', publishedAt: now, text: 'Київщина: тривають екстрені відключення' };
+  const noRender = { render: () => assert.fail('regional evidence caused a schedule render') };
+  const next = await withScheduleImages(advance(initial.state, [], now, now, [post]), now, noRender);
+  assert.equal(next.changed, true);
+  assert.equal(next.pngs.size, 0);
+  assert.equal(next.state.lastDigest, initial.state.lastDigest);
+  assert.deepEqual(next.state.scheduleVerification, initial.state.scheduleVerification);
+  assert.equal(next.state.emergency.regional.kind, 'order');
+  assert.equal(advance(next.state, [], now, now, [post]).changed, false);
+  const later = await prepare(next.state, [observation('b', now + 60_000, { today: { 3: 'no' } })], now + 60_000);
+  assert.deepEqual(later.state.emergency.regional, next.state.emergency.regional);
+  assert.notEqual(later.state.schedule.hash, next.state.schedule.hash);
+  validateCheckpoint(later.state);
+});
+
 test('adds checksums to a legacy image generation without emitting schedule news', async () => {
   const initial = await prepare(emptyState(), [observation('a', when)], when);
   const legacy = structuredClone(initial.state);

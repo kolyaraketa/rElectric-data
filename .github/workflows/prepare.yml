@@ -139,6 +139,9 @@ jobs:
       - name: Publish a consistent snapshot
         timeout-minutes: 7
         env:
+          REGIONAL_BOT_TOKEN: ${{ secrets.REGIONAL_BOT_TOKEN }}
+          DTEK_CHANNEL_ID: ${{ vars.DTEK_CHANNEL_ID }}
+          UKRENERGO_CHANNEL_ID: ${{ vars.UKRENERGO_CHANNEL_ID }}
           DTEK_OBSERVATION: ${{ needs.observe.result == 'success' && needs.observe.outputs.observation || '' }}
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           R2_IMAGE_BUCKET: ${{ vars.R2_IMAGE_BUCKET }}

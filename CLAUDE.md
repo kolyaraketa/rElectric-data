@@ -40,6 +40,8 @@ The write job uploads each distinct validated PNG to the private Standard R2 buc
 
 Verification and publication install locked runtime dependencies with lifecycle scripts disabled, including the PNG decoder. Only the optional observation job installs browser tooling. Manual dispatch defaults to read-only preview in its own concurrency group. Publication requires the fully qualified default-branch ref, the intended repository, and `ENABLE_DATA_PUBLICATION=true`. The publish job compares the ref case-sensitively before checkout or credential use. First publication also needs an explicit manual dispatch with both `publish` and `bootstrap` selected. Both generated refs must be absent. The write job uses the standard repository token. Each attempt has 180 seconds, with one retry, a seven-minute step limit and a ten-minute job limit.
 
+Run `node --test test/fallback.test.js` for the December 30, 2026 fallback revisions and primary recovery. Release a compatible Worker first. Keep consumed observations behind the existing checkpoint. The Worker repository's offline `scripts/recover-december-30.mjs` reconstructs historical coverage separately without publishing events or advancing verification clocks.
+
 ## Release and configuration
 
 Review the changes against `origin/main` and run the relevant local checks. Pull requests and nonpublishing dispatches use `verify` with read-only contents permission, runtime dependencies, tests and renderer checks. A nonpublishing dispatch also runs a preview. The external scheduler invokes the publishing path on the default branch. A source push requires no additional dispatch. Do not create a second scheduler.
@@ -65,6 +67,22 @@ For a producer regression, restore compatible source on `main` through the norma
 2. Drain variant jobs through the compatible Worker. Use the Worker's drain and retirement procedure for staged unsent variant main intents. Reconcile ambiguous main and aggregate sends from verified Telegram evidence. Once drained, hold continuation, Queue and webhook writers. Require `SCHEDULE_RELEASE_MODE=paused node scripts/verify-schedule-release.mjs before` in `rElectric` to pass and confirm `SELECT COUNT(*) AS n FROM schedule_delivery_images` returns zero.
 3. Keep the holds in place, set `SCHEDULE_DIFF_DELIVERY_ENABLED=false`, and authorize one explicit producer run with `publish=true` and `bootstrap=false`. The compatible producer reads the current guard and creates a fresh generation with six legacy PNG paths and legacy-sized manifests. Verify both refs, stream and event continuity, and the R2 references.
 4. Downgrade only after the replacement guard is verified and the [Worker downgrade gate](https://github.com/kolyaraketa/rElectric/blob/main/CLAUDE.md#schedule-diff-rollout-and-recovery) passes. Preserve D1 receipts and the monotonic cursor. Resume normal producer dispatch and Worker admission after confirming the receiving Worker accepts the fresh legacy generation.
+
+## Regional announcements
+
+The reader remains optional and disabled unless separately configured. Run `node --test test/regional.test.js test/fallback.test.js` for ambiguous cancellations, including timing on separate lines, and independent emergency observations. A new restriction observation must not advance schedule verification or manufacture a schedule event.
+
+Only enable a channel after its operator authorizes the intended use and admits a dedicated [Telegram bot](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get). Keep the reader exclusive to this workflow, with no webhook or other poller. Never reuse the Worker delivery bot or a personal session. Leave the settings absent to disable acquisition.
+
+- Put the reader token in the Actions secret `REGIONAL_BOT_TOKEN` and set the Actions variable `DTEK_CHANNEL_ID` for `@dtek_ua`, `UKRENERGO_CHANNEL_ID` for `@Ukrenergo`, or both. Use distinct signed decimal [channel IDs](https://core.telegram.org/api/bots/ids) verified with the operators. Only the guarded publication step receives these settings.
+- Each publication attempt reads one [getUpdates](https://core.telegram.org/bots/api#getupdates) page independently of the address result. It confirms the consumed page only after guarded success or a validated no-op. A lost acknowledgement permits replay. An empty page cannot verify membership. Check a genuine new operator post and its original clock before relying on coverage.
+- There is no preview or mirror fallback. The schedule form can disappear. Its absence provides no recovery evidence. [XOTT69/dtek](https://github.com/XOTT69/dtek/blob/main/src/emergency.mjs) informed the geographic and recovery rules. Its latest status lacks a reliable edit clock and a complete sequence of confirmations. The MIT notice is in `src/regional.js`.
+
+The schedule [fallback](https://github.com/uapowerguardkit/outage-data-ua/issues/55#issuecomment-8212893038) uses the same monitor that publishes `kiivska-oblast`. Counting both flags as corroboration can double-count one observation. The [bulletin selector](https://github.com/uapowerguardkit/outage-data-ua/blob/3f5bf262493bb053fd49918ade0701e275c039f3/plugins/regions/shared/emergency-status.js) can retain an announcement for 24 hours. Repeated Git commits can carry the same regional file. Keep these signals out of the regional reader. A challenge page, missing form or failed directory lookup says nothing about recovery.
+
+Run `node --test test/regional-updates.test.js test/regional.test.js test/git.test.js` offline. For the December incident replay, use the sibling Worker checkout with dependencies installed in both projects and run `RELECTRIC_DATA_REPLAY=1 npm test -- tests/integration/regional-replay.test.js`. The replay uses simulated Telegram updates and building responses.
+
+With the pinned Git object available, run `RELECTRIC_BASELINE_REPLAY=1 node --test test/checkpoint.test.js test/regional.test.js`. The round trip uses the archived `da4404d` modules in a temporary directory. A district change in that version can omit the regional projection. Validate the original tree first. The next advance restores the projection from the retained history. An incomplete legacy history without its projection requires recovery from a verified checkpoint.
 
 ## Isolated building lookup
 

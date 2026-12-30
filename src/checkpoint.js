@@ -1,12 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validBuchaCheckpoint } from './bucha.js';
+import { validRegional, validRegionalHistory } from './regional.js';
 import { validAddress } from './address.js';
 import { DISTRICTS } from './emergency.js';
 import { GROUPS, hash, validScheduleUpdate } from './schedule.js';
 import { slotsFor } from './schedule-chart.js';
 import { IMAGE_GROUP, hasImageChecksum, imageDay, imageDaysFromHistory, imageEntries, retainedImagePrior, validDeliveryInputs, validImageInputs } from './schedule-images.js';
 import { REGION, EVENT_LIMIT, ANCHOR_LIMIT, digest, eventDigest, oid, streamIdValid } from './state.js';
-import { isoMillis, nextDay } from './time.js';
+import { isoMillis, kyivDate, nextDay } from './time.js';
 
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 const positive = value => nonnegative(value) && value > 0;
@@ -62,6 +63,9 @@ export function validSchedule(schedule) {
   return validSource(schedule?.source) && Array.isArray(schedule.dates) && schedule.dates.length === 2
     && schedule.dates.every(day) && Array.isArray(schedule.any) && schedule.any.length === 2
     && schedule.any.every(value => value == null || typeof value === 'boolean')
+    && (schedule.source.fallback === undefined || schedule.source.fallback === true && schedule.source.updateKyiv === null
+      && kyivDate(isoMillis(schedule.source.observedAt)) === schedule.dates[0]
+      && [true, false, null].includes(schedule.source.emergency))
     && Object.keys(schedule.groups ?? {}).length === GROUPS.length
     && GROUPS.every(group => {
       const { hash: key, ...content } = schedule.groups[group] ?? {};
@@ -168,14 +172,23 @@ function validate(state) {
     || state.emergency.hash !== operationalHash(state.emergency.districts)
     || operationalHash(state.emergency.confirmed) !== operationalHash(state.confirmed)
     || !statuses.has(state.emergency.evidence)
+    || state.emergency.indicator !== undefined && (!validSource(state.emergency.indicator)
+      || typeof state.emergency.indicator.active !== 'boolean'
+      || isoMillis(state.emergency.indicator.observedAt) > state.observedAt
+      || !isDeepStrictEqual(state.emergency.indicator, state.notice?.indicator))
     || !validBuchaCheckpoint(state, published)
     || !validAddressCheckpoint(state)
+    || !validRegional(state.emergency.regional, state.generation, published)
+    || !validRegionalHistory(state.regionalHistory, state.emergency.regional, state.generation, published)
     || state.emergency.validUntil != null && !(isoMillis(state.emergency.validUntil) > published)
     || (state.schedule == null ? state.order != null || state.scheduleVerification != null
       : !validSchedule(state.schedule) || !day(state.order?.day) || state.order.day !== state.schedule.dates[0]
         || (state.order.updated === null ? state.schedule.source.updateKyiv !== null
           : !validScheduleUpdate(state.order.updated, state.order.day, state.logicalAt))
-        || !validSource(state.scheduleVerification))
+        || !validSource(state.scheduleVerification)
+        || state.schedule.source.fallback && (isoMillis(state.scheduleVerification.observedAt) < isoMillis(state.schedule.source.observedAt)
+          || isoMillis(state.scheduleVerification.observedAt) > state.logicalAt
+          || kyivDate(isoMillis(state.scheduleVerification.observedAt)) !== state.order.day))
     || !validRing({ ...state, firstId: state.events?.[0]?.id ?? null })
     || !state.payloads || typeof state.payloads !== 'object' || Array.isArray(state.payloads)) return false;
   const referenced = new Set(state.events.map(event => event.payload));
@@ -241,6 +254,7 @@ export function cursorDecision(cursor, { snapshot, events, commit }, now, pendin
     || !validDistricts(snapshot.emergency?.districts) || !validDistricts(snapshot.emergency?.confirmed)
     || snapshot.emergency.hash !== operationalHash(snapshot.emergency.districts)
     || !statuses.has(snapshot.emergency.evidence)
+    || !validRegional(snapshot.emergency.regional, snapshot.generation, published)
     || (snapshot.emergency.evidence === 'available' || snapshot.emergency.validUntil != null)
       && !(isoMillis(snapshot.emergency.validUntil) > published)) return outcome('invalid');
 

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { cursorDecision, validateCheckpoint } from '../src/checkpoint.js';
 import { claimDelivery, scanConsumer } from '../src/consumer.js';
 import { advance, emptyState, render } from '../src/state.js';
@@ -425,3 +430,39 @@ test('restart after an ambiguous send or unacknowledged claim preserves the deli
     assert.deepEqual(restarted.saved().intents, saved.intents);
   }
 });
+
+test('phase 1.1 — da4404d round trip with a nonempty schedule and a district change',
+  { skip: process.env.RELECTRIC_BASELINE_REPLAY !== '1' }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'relectric-baseline-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const input = execFileSync('git', ['archive', 'da4404df454aa25b061f580c2d3f09acefe51921', 'src', 'package.json', 'package-lock.json'],
+      { maxBuffer: 8 * 1024 * 1024 });
+    execFileSync('tar', ['-x', '-C', dir], { input });
+    const old = await import(pathToFileURL(join(dir, 'src/state.js')));
+    const legacy = await import(pathToFileURL(join(dir, 'src/checkpoint.js')));
+    const saved = (state, writer, reader) => {
+      const wire = writer.render(state);
+      const next = JSON.parse(wire['checkpoint.json']);
+      reader.validateCheckpoint(next);
+      assert.deepEqual(render(next), wire);
+      return next;
+    };
+    const initial = saved(old.advance(old.emptyState(stream), [row(1)], when + 1000).state, old, { validateCheckpoint });
+    const post = { id: 42, source: 'dtek', text: 'Київщина: тривають екстрені відключення', publishedAt: when + 2000 };
+    const active = saved(advance(initial, [], when + 2000, when + 2000, [post]).state, { render }, legacy);
+    const rolled = old.advance(active, [row(3, false)], when + 3000).state;
+    assert.equal(rolled.emergency.regional, undefined);
+    assert.ok(rolled.regionalHistory);
+    legacy.validateCheckpoint(rolled);
+    const restored = saved(rolled, old, { validateCheckpoint });
+    const next = advance(restored, [], when + 4000);
+    assert.equal(next.changed, true);
+    assert.deepEqual(next.state.emergency.regional, active.emergency.regional);
+    assert.equal(next.state.lastDigest, rolled.lastDigest);
+    assert.equal(next.state.schedule.hash, rolled.schedule.hash);
+    validateCheckpoint(next.state);
+    const edit = { ...post, editedAt: when + 5000, text: 'Київщина: екстрені відключення скасовано' };
+    const after = advance(next.state, [], edit.editedAt, edit.editedAt, [edit]).state;
+    assert.equal(after.emergency.regional.kind, 'cancelled');
+    validateCheckpoint(after);
+  });
