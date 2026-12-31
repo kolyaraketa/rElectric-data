@@ -53,29 +53,31 @@ test('exact form selection discards unrelated records and aborts on a challenge 
     } } } };
   Object.assign(globalThis, globals);
   t.after(() => { for (const key in globals) delete globalThis[key]; });
-  assert.deepEqual(await selectBuilding(input), body(repair));
+  assert.deepEqual(await selectBuilding(input), { ...body(repair), usedDirectory: false });
   const original = DisconSchedule.streets;
+  DisconSchedule.streets = { ...original, unrelated: null };
+  assert.deepEqual(await selectBuilding(input), { ...body(repair), usedDirectory: false });
   for (const directory of [true, 'bad', [], new Date(), { 'test city': null }, { 'test city': 'bad' },
     { 'test city': ['other', 1] }, { 'other city': [null] }]) {
     DisconSchedule.streets = directory;
-    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response' });
+    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response', failureStage: 'directory' });
   }
   for (const directory of [{ 'other city': ['other'] }, { 'test city': ['other'] }]) {
     DisconSchedule.streets = directory;
-    assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved' });
+    assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved', failureStage: 'directory' });
   }
   DisconSchedule.streets = original;
   delete fixture.data.target;
-  assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved' });
+  assert.deepEqual(await selectBuilding(input), { failure: 'address_unresolved', failureStage: 'record' });
   for (const patch of [{ result: undefined }, { showUserGroup: 'yes' }, { showCurOutageParam: null },
     { updateTimestamp: 'bad' }, { updateTimestamp: '19:00 31.02.2026' }, { data: [] }, { data: { other: null } }, { data: { other: [{}] } }]) {
     const saved = { ...fixture };
     Object.assign(fixture, patch);
-    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response' });
+    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response', failureStage: 'response' });
     Object.assign(fixture, saved);
   }
   fixture.result = false;
-  assert.deepEqual(await selectBuilding(input), { failure: 'unavailable' });
+  assert.deepEqual(await selectBuilding(input), { failure: 'unavailable', failureStage: 'response' });
   fixture.result = true;
   fixture.data.target = repair;
   for (const [status, reason, result] of [
@@ -84,13 +86,138 @@ test('exact form selection discards unrelated records and aborts on a challenge 
     [0, 'error', { httpStatus: 0 }], [0, 'abort', { failure: 'unknown' }], [200, 'parsererror', { failure: 'invalid_response' }],
   ]) {
     window.jQuery.ajax = () => ({ done() { return this; }, fail(callback) { callback({ status }, reason); } });
-    assert.deepEqual(await selectBuilding(input), result);
+    assert.deepEqual(await selectBuilding(input), { ...result, failureStage: reason === 'parsererror' ? 'response' : 'request' });
   }
+  window.jQuery.ajax = () => ({ done() { return this; }, fail(callback) {
+    callback({ status: 200, responseText: '<iframe src="/_Incapsula_Resource?PRIVATE">' }, 'parsererror');
+  } });
+  assert.deepEqual(await selectBuilding(input), { failure: 'access_challenge', failureStage: 'response' });
   window.jQuery.ajax = () => assert.fail('challenge must stop before form submission');
-  document.title = 'Access denied';
-  assert.deepEqual(await selectBuilding(input), { failure: 'unknown' });
-  document.title = 'Verify you are human';
-  assert.deepEqual(await selectBuilding(input), { failure: 'access_challenge' });
+  for (const title of ['Access denied', 'Verify you are human', 'Request unsuccessful', 'Just a moment']) {
+    document.title = title;
+    assert.deepEqual(await selectBuilding(input), { failure: 'access_challenge', failureStage: 'readiness' });
+  }
+  document.title = '';
+  document.querySelector = key => key.includes('_Incapsula_Resource') ? {} : null;
+  assert.equal((await selectBuilding(input)).failure, 'access_challenge');
+});
+
+test('without a schedule form, verify the exact directory before selecting the December repair', async t => {
+  const input = buildingLookup(['fixture', 'test street', 'target']);
+  const directory = { result: true, streets: { fixture: ['test street'] } };
+  const incident = { ...repair, start_date: '07:16 31.12.2026', end_date: '15:15 31.12.2026' };
+  const answer = { result: true, showCurOutageParam: true, showUserGroup: false,
+    showTableSchedule: false, showCurSchedule: false, showTablePlan: false, showTableFact: false,
+    updateTimestamp: '07:17 31.12.2026', data: { unrelated: order, target: incident } };
+  const meta = { 'meta[name="ajaxUrl"]': '/ua/ajax', 'meta[name="csrf-token"]': 'fixture' };
+  let listing = directory;
+  const calls = [];
+  const globals = {
+    location: { href: 'https://www.dtek-krem.com.ua/ua/shutdowns' },
+    document: { title: '', querySelector: key => meta[key] ? { content: meta[key] } : null },
+    window: { jQuery: { ajax({ url, type, data, timeout }) {
+      calls.push(data);
+      assert.equal(url, '/ua/ajax');
+      assert.equal(type, 'POST');
+      assert.ok(timeout > 0 && timeout <= 12_000);
+      const response = data === 'method=getStreets' ? listing : answer;
+      return { done(callback) { callback(response, null, { status: 200 }); return this; }, fail() {} };
+    } } },
+  };
+  Object.assign(globalThis, globals);
+  t.after(() => { for (const key in globals) delete globalThis[key]; });
+
+  const at = Date.parse('2026-12-31T05:17:00Z');
+  const selected = await selectBuilding(input);
+  assert.deepEqual(calls, ['method=getStreets', input.data]);
+  assert.deepEqual(selected, { ...body(incident), showUserGroup: false, updateTimestamp: answer.updateTimestamp, usedDirectory: true });
+  const baseline = regional(empty);
+  const activated = withAddress(baseline, advance(baseline, [], at), addressObservation(selected, at), at);
+  assert.equal(activated.state.emergency.address.kind, 'local');
+
+  for (const [reply, failure] of [
+    [{ result: false, streets: directory.streets }, 'unavailable'],
+    [{ streets: directory.streets }, 'invalid_response'], [{ result: true, streets: [] }, 'invalid_response'],
+    [{ result: true, streets: { fixture: ['test street', null] } }, 'invalid_response'],
+    [{ result: true, streets: { other: ['test street'] } }, 'address_unresolved'],
+    [{ result: true, streets: { fixture: ['Test street'] } }, 'address_unresolved'],
+  ]) {
+    listing = reply;
+    calls.length = 0;
+    assert.deepEqual(await selectBuilding(input), { failure, failureStage: 'directory' });
+    assert.deepEqual(calls, ['method=getStreets']);
+  }
+  for (const [key, value] of [['ajaxUrl', 'https://example.invalid/ua/ajax'], ['ajaxUrl', ''], ['csrf-token', ' ']]) {
+    const tag = 'meta[name="' + key + '"]';
+    const saved = meta[tag];
+    meta[tag] = value;
+    calls.length = 0;
+    assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response', failureStage: 'readiness' });
+    assert.equal(calls.length, 0);
+    meta[tag] = saved;
+  }
+  window.jQuery.ajax = ({ data }) => {
+    calls.push(data);
+    document.title = 'Access denied';
+    return { done(callback) { callback(directory, null, { status: 200 }); return this; }, fail() {} };
+  };
+  assert.deepEqual(await selectBuilding(input), { failure: 'access_challenge', failureStage: 'readiness' });
+  assert.deepEqual(calls, ['method=getStreets']);
+  document.title = '';
+  delete window.jQuery;
+  assert.deepEqual(await selectBuilding(input), { failure: 'invalid_response', failureStage: 'readiness' });
+});
+
+test('group label visibility never substitutes for current outage visibility or applicable scope', () => {
+  const hiddenLabel = record => ({ ...body(record, 5), showUserGroup: false });
+  const activated = step(regional(empty), 5, addressObservation(hiddenLabel(order), time(5)));
+  assert.equal(activated.emergency.address.kind, 'order');
+  for (const patch of [{ result: false }, { showCurOutageParam: false }, { showCurOutageParam: undefined },
+    { showUserGroup: undefined }, { showUserGroup: 'false' }, { selected: { ...empty, sub_type_reason: ['GPV1.2'] } },
+    { selected: [order, repair] }, { selected: null }]) {
+    assert.equal(addressObservation({ ...body(empty, 10), showUserGroup: false, ...patch }, time(10)), null);
+  }
+  const recovery = { ...body(empty, 10), showUserGroup: false };
+  assert.equal(step(activated, 10, addressObservation(recovery, time(10))).emergency.address.kind, 'cancelled');
+});
+
+test('stabilization needs affirmative GPV scope even when the group label is hidden', () => {
+  for (const showUserGroup of [true, false]) {
+    for (const sub_type_reason of [null, []]) {
+      const read = record => addressObservation({ ...body({ ...record, sub_type_reason }, 5), showUserGroup }, time(5));
+      const unscoped = read(stabilization);
+      for (const incident of [repair, order]) {
+        assert.equal(read(incident), sample(incident, 5));
+        const prior = regional(incident);
+        const held = step(prior, 5, unscoped);
+        assert.deepEqual(held.emergency.address, { ...prior.emergency.address, supported: false });
+      }
+      assert.equal(unscoped, null);
+    }
+    const scoped = addressObservation({ ...body(stabilization, 5), showUserGroup }, time(5));
+    assert.equal(step(regional(repair), 5, scoped).emergency.address.kind, 'schedules');
+    assert.equal(step(regional(order), 5, scoped).emergency.address.kind, 'cancelled');
+  }
+});
+
+test('explicit normal and applicable emergency records cannot activate or replace an incident in either order', () => {
+  const other = { ...empty, sub_type_reason: ['GPV1.2'] };
+  for (const incident of [order, repair]) {
+    for (const pair of [[empty, incident], [incident, empty]]) {
+      const input = sample(pair, 5);
+      assert.equal(input, null);
+      for (const record of [empty, order, repair]) {
+        const previous = regional(record);
+        const held = step(previous, 5, input).emergency.address;
+        assert.equal(held.kind, previous.emergency.address.kind);
+        assert.equal(held.generation, previous.emergency.address.generation);
+      }
+    }
+    for (const companion of [other, stabilization]) {
+      assert.equal(sample([companion, incident]), sample(incident));
+      assert.equal(sample([incident, companion]), sample(incident));
+    }
+  }
 });
 
 test('classifies verified subtypes, spelling variants, empty records, and explicit line scopes', () => {
@@ -111,7 +238,7 @@ test('classifies verified subtypes, spelling variants, empty records, and explic
 
 test('rejects incomplete, stale, hidden, unknown, other-line and planned evidence without clearing', () => {
   const active = regional(order);
-  const invalid = [{ result: false }, { showUserGroup: false }, { showCurOutageParam: false },
+  const invalid = [{ result: false }, { showUserGroup: null }, { showCurOutageParam: false },
     { updateTimestamp: '18:45 24.12.2026' }, { updateTimestamp: '19:06 24.12.2026' }, { updateTimestamp: '19:01 32.12.2026' }];
   for (const patch of invalid) assert.equal(addressObservation({ ...body(empty), ...patch }, time(5)), null);
   for (const record of [null, {}, [], [empty, null], { ...empty, sub_type: 'Планові ремонтні роботи' },
@@ -222,7 +349,8 @@ test('shares the publication generation and preserves a concurrent schedule and 
   } }];
   const prior = regional(order);
   const ordinary = advance(prior, rows, time(5));
-  const combined = withAddress(prior, ordinary, null, time(5));
+  const rejected = sample({ ...stabilization, sub_type_reason: [] }, 5);
+  const combined = withAddress(prior, ordinary, rejected, time(5));
   const { state } = await withScheduleImages(combined, time(5));
   validateCheckpoint(state);
   assert.equal(state.generation, prior.generation + 1);

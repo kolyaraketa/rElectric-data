@@ -1,8 +1,10 @@
 import { writeSync } from 'node:fs';
 
-const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'forbidden', 'rate_limited',
+const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'unauthorized', 'forbidden', 'rate_limited',
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
+const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
+const failureStages = new Set(['navigation', 'readiness', 'directory', 'request', 'response', 'record']);
 const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
 
 // Numeric secret masks can reveal matching substrings and invalidate JSON numbers.
@@ -21,6 +23,9 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
     const { status } = diagnostic;
     const entry = { event: 'address', stage, status: (observing ? capture : publisher).has(status) ? status : 'unknown' };
     if (observing) {
+      const { deniedRequest, failureStage } = diagnostic;
+      if (deniedRequests.has(deniedRequest)) entry.deniedRequest = deniedRequest;
+      if (status !== 'ok' && failureStages.has(failureStage)) entry.failureStage = failureStage;
       for (const key of ['startup', 'navigation', 'lookup', 'total']) {
         const value = diagnostic[key + 'Ms'];
         if (Number.isSafeInteger(value) && value >= 0 && value <= 120_000) entry[key] = duration(value, key === 'total');

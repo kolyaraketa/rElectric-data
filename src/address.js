@@ -24,16 +24,16 @@ function classify(record, updated) {
   const label = record.sub_type.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ').replace(/\.$/, '');
   if (/^екстренн?і відключення(?: \(аварійне без застосування графіку погодинних відключень\))?$/.test(label)) return 'order';
   if (label === 'аварійні ремонтні роботи') return 'local';
-  if (/^стабілізаційне відключення(?: \(згідно графіку погодинних відключень\))?$/.test(label)) return 'stabilization';
+  if (/^стабілізаційне відключення(?: \(згідно графіку погодинних відключень\))?$/.test(label)) return groups?.includes('GPV6.2') ? 'stabilization' : null;
   return 'unsupported';
 }
 
 // Only the exact building selected inside the page reaches this boundary.
 export function addressObservation(body, now, diagnostic = {}) {
   diagnostic.status = 'invalid_response';
-  const flags = [body?.result, body?.showCurOutageParam, body?.showUserGroup];
-  if (flags.includes(false)) diagnostic.status = 'unavailable';
-  if (!flags.every(flag => flag === true)) return null;
+  // showUserGroup controls the schedule label. The selected record determines GPV scope.
+  if (body?.result === false || body?.showCurOutageParam === false) diagnostic.status = 'unavailable';
+  if (body?.result !== true || body.showCurOutageParam !== true || typeof body.showUserGroup !== 'boolean') return null;
   const updated = kyivMinute(body.updateTimestamp);
   if (updated == null || updated > now) return null;
   diagnostic.ageMs = now - updated;
@@ -46,7 +46,8 @@ export function addressObservation(body, now, diagnostic = {}) {
   const kinds = new Set(records.map(record => classify(record, updated)));
   kinds.delete('other');
   if (kinds.has(null)) return null;
-  if (!kinds.size || kinds.has('unsupported') || kinds.has('local') && kinds.has('order')) {
+  const conflicting = ['normal', 'local', 'order'].filter(kind => kinds.has(kind)).length > 1;
+  if (!kinds.size || kinds.has('unsupported') || conflicting) {
     diagnostic.status = 'unsupported';
     return null;
   }

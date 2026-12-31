@@ -4,6 +4,7 @@ import { reportAddress } from '../src/address-diagnostics.js';
 
 const url = 'https://www.dtek-krem.com.ua/ua/shutdowns';
 
+const denials = [401, 403, 429];
 const networkErrors = new Set(['net::ERR_NAME_NOT_RESOLVED', 'net::ERR_CONNECTION_RESET', 'net::ERR_CONNECTION_CLOSED',
   'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_TIMED_OUT', 'net::ERR_TIMED_OUT', 'net::ERR_INTERNET_DISCONNECTED',
   'net::ERR_ADDRESS_UNREACHABLE', 'net::ERR_NETWORK_CHANGED']);
@@ -14,49 +15,89 @@ export function buildingLookup([city, street, house]) {
     form.set('data[' + i + '][name]', key);
     form.set('data[' + i + '][value]', value);
   }
-  return { city, street, house, data: form.toString() };
+  // A page-initiated XHR can have the identical form, especially for getStreets.
+  return { city, street, house, data: form.toString(), directoryData: 'method=getStreets',
+    requestId: crypto.randomUUID(), directoryId: crypto.randomUUID() };
 }
 
 // Run in the public form's own page. Do not return the street directory or other buildings.
-export async function selectBuilding({ city, street, house, data }) {
-  if (location.href !== 'https://www.dtek-krem.com.ua/ua/shutdowns') return { failure: 'unknown' };
-  if (document.querySelector('iframe[src*="/bframe"],#challenge-form')
-    || /captcha|verify you are human/i.test(document.title)) return { failure: 'access_challenge' };
-  if (document.querySelector('iframe[src*="_Incapsula_Resource"]')
-    || /incident id|request unsuccessful|access denied|just a moment/i.test(document.title)) return { failure: 'unknown' };
-  const directory = typeof DisconSchedule !== 'undefined' && DisconSchedule?.streets;
+export async function selectBuilding({ city, street, house, data, directoryData, requestId, directoryId }) {
   const isMap = value => Object.prototype.toString.call(value) === '[object Object]';
   const text = value => typeof value === 'string' && value.trim() !== '';
-  if (!directory || typeof window.jQuery?.ajax !== 'function') return { failure: 'invalid_response' };
-  const streets = directory[city];
-  if (!Array.isArray(streets) || !streets.includes(street)) {
-    const valid = isMap(directory) && Object.entries(directory).every(([key, list]) =>
-      text(key) && Array.isArray(list) && list.every(text));
-    return { failure: valid ? 'address_unresolved' : 'invalid_response' };
+  const deadline = performance.now() + 12_000;
+  let directory = typeof DisconSchedule === 'undefined' ? undefined : DisconSchedule?.streets;
+  const needsDirectory = directory === undefined;
+
+  function readiness() {
+    if (location.href !== 'https://www.dtek-krem.com.ua/ua/shutdowns') return 'unknown';
+    if (document.querySelector('iframe[src*="/bframe"],#challenge-form,iframe[src*="_Incapsula_Resource"]')
+      || /captcha|verify you are human|incident id|request unsuccessful|access denied|just a moment/i.test(document.title)) {
+      return 'access_challenge';
+    }
+    if (document.baseURI && new URL('/ua/ajax', document.baseURI).origin !== location.origin) return 'invalid_response';
+    if (typeof window.jQuery?.ajax !== 'function') return 'invalid_response';
+    if (needsDirectory) {
+      const endpoint = document.querySelector('meta[name="ajaxUrl"]')?.content;
+      if (!['/ua/ajax', 'https://www.dtek-krem.com.ua/ua/ajax'].includes(endpoint)
+        || !text(document.querySelector('meta[name="csrf-token"]')?.content)) return 'invalid_response';
+    }
   }
-  let oversized = false;
-  const { body, status, reason } = await new Promise(resolve => window.jQuery.ajax({
-    url: '/ua/ajax', type: 'POST', data, dataType: 'json', timeout: 12_000, global: false,
-    xhrFields: { onprogress(event) {
-      if (event.loaded > 1024 * 1024) {
-        oversized = true;
-        event.target.abort();
-      }
-    } },
-  }).done((body, _, xhr) => resolve({ body, status: xhr.status }))
-    .fail((xhr, reason) => resolve({ status: xhr?.status, reason })));
-  if (reason === 'timeout') return { failure: 'lookup_timeout' };
-  if (oversized || reason === 'parsererror') return { failure: 'invalid_response' };
-  if (status === 0 && reason !== 'error') return { failure: 'unknown' };
-  if (status !== 200) return Number.isInteger(status) ? { httpStatus: status } : { failure: 'unknown' };
-  if (body?.result === false || body?.showCurOutageParam === false || body?.showUserGroup === false) return { failure: 'unavailable' };
-  if (!isMap(body?.data)) return { failure: 'invalid_response' };
+
+  async function post(data, failureStage) {
+    const failure = readiness();
+    if (failure) return { failure, failureStage: 'readiness' };
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) return { failure: 'lookup_timeout', failureStage };
+    let oversized = false;
+    const { body, status, reason, blocked } = await new Promise(resolve => window.jQuery.ajax({
+      url: '/ua/ajax', type: 'POST', data, dataType: 'json', timeout, global: false,
+      headers: { 'X-Request-ID': failureStage === 'directory' ? directoryId : requestId },
+      xhrFields: { onprogress(event) {
+        if (event.loaded > 1024 * 1024) {
+          oversized = true;
+          event.target.abort();
+        }
+      } },
+    }).done((body, _, xhr) => resolve({ body, status: xhr.status }))
+      .fail((xhr, reason) => resolve({ status: xhr?.status, reason,
+        blocked: reason === 'parsererror' && /_Incapsula_Resource|challenge-form|verify you are human|request unsuccessful|access denied/i.test(xhr?.responseText) })));
+    if (reason === 'timeout' || performance.now() >= deadline) return { failure: 'lookup_timeout', failureStage };
+    if (oversized || reason === 'parsererror') {
+      return { failure: blocked ? 'access_challenge' : 'invalid_response', failureStage: 'response' };
+    }
+    if (!Number.isInteger(status) || status === 0 && reason !== 'error') return { failure: 'unknown', failureStage };
+    if (status !== 200) return { httpStatus: status, failureStage };
+    return { body };
+  }
+
+  if (needsDirectory) {
+    const result = await post(directoryData, 'directory');
+    if (!Object.hasOwn(result, 'body')) return result;
+    if (result.body?.result !== true) {
+      return { failure: result.body?.result === false ? 'unavailable' : 'invalid_response', failureStage: 'directory' };
+    }
+    directory = result.body.streets;
+  }
+  const streets = isMap(directory) && Object.hasOwn(directory, city) && directory[city];
+  if (!Array.isArray(streets) || !streets.includes(street) || !streets.every(text)) {
+    const valid = isMap(directory) && Object.keys(directory).length && Object.entries(directory).every(([key, list]) =>
+      text(key) && Array.isArray(list) && list.every(text));
+    return { failure: valid ? 'address_unresolved' : 'invalid_response', failureStage: 'directory' };
+  }
+
+  const reply = await post(data, 'request');
+  if (!Object.hasOwn(reply, 'body')) return reply;
+  const failure = readiness();
+  if (failure) return { failure, failureStage: 'readiness' };
+  const { body } = reply;
+  if (body?.result === false || body?.showCurOutageParam === false) return { failure: 'unavailable', failureStage: 'response' };
+  if (!isMap(body?.data)) return { failure: 'invalid_response', failureStage: 'response' };
   const { result, showCurOutageParam, showUserGroup, updateTimestamp } = body;
   if (!Object.hasOwn(body.data, house)) {
     // Inspect unrelated records only on a miss. They cannot veto an exact match.
     const stamp = typeof updateTimestamp === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d (\d\d)\.(\d\d)\.(20\d\d)$/.exec(updateTimestamp);
     const date = stamp && [stamp[3], stamp[2], stamp[1]].join('-');
-    const valid = isMap(body) && result === true && showCurOutageParam === true && showUserGroup === true
+    const valid = isMap(body) && result === true && showCurOutageParam === true && typeof showUserGroup === 'boolean'
       && date && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().startsWith(date)
       && Object.entries(body.data).every(([key, value]) => {
         const records = Array.isArray(value) ? value : [value];
@@ -65,13 +106,15 @@ export async function selectBuilding({ city, street, house, data }) {
           && (record.sub_type_reason === null || Array.isArray(record.sub_type_reason)
             && record.sub_type_reason.length <= 2 && record.sub_type_reason.every(text)));
       });
-    return { failure: valid ? 'address_unresolved' : 'invalid_response' };
+    return valid ? { failure: 'address_unresolved', failureStage: 'record' }
+      : { failure: 'invalid_response', failureStage: 'response' };
   }
-  return { result, showCurOutageParam, showUserGroup, updateTimestamp, selected: body.data[house] };
+  return { result, showCurOutageParam, showUserGroup, updateTimestamp, selected: body.data[house], usedDirectory: needsDirectory };
 }
 
 function httpFailure(status) {
   if (!Number.isInteger(status) || status < 100 || status > 599) return 'unknown';
+  if (status === 401) return 'unauthorized';
   if (status === 403) return 'forbidden';
   if (status === 429) return 'rate_limited';
   return status >= 500 ? 'server_error' : 'other_http_error';
@@ -84,21 +127,63 @@ async function timed(diagnostic, key, run) {
 }
 
 export async function observe(inputs, { chromium, errors }, diagnostic) {
+  const lookup = buildingLookup(inputs);
   diagnostic.status = 'launch_failed';
   const browser = await timed(diagnostic, 'startupMs', () => chromium.launch({
     channel: 'chrome', chromiumSandbox: true, headless: true, timeout: 15_000,
     env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: 'C.UTF-8' },
   }));
-  let stopped;
-  let navigationFailed = false;
+  const endpoint = new URL('/ua/ajax', url).href;
+  const building = { stage: 'request', id: lookup.requestId };
+  const directory = { stage: 'directory', id: lookup.directoryId };
+  let stopped, body, observedAt;
+  let navigationFailed = false, ambiguous = false;
+  const unique = form => form.request !== undefined && !ambiguous && !form.duplicate;
+
+  function verified(form) {
+    if (!unique(form)) return false;
+    try {
+      const request = form.request;
+      const response = request.existingResponse();
+      return request.failure() === null && request.redirectedFrom() === null && request.redirectedTo() === null
+        && response?.request() === request && response.url() === endpoint && response.status() === 200
+        && response.fromServiceWorker() === false;
+    } catch { return false; }
+  }
+
   try {
     diagnostic.status = 'unknown';
     const page = await browser.newPage({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
+    function lookupForm(request) {
+      if (request.resourceType() !== 'xhr' || request.method() !== 'POST'
+        || request.url() !== endpoint || request.frame() !== page.mainFrame()) return;
+      const data = request.postData();
+      if (data == null) return null;
+      if (data === lookup.data) return building;
+      if (data === lookup.directoryData) return directory;
+    }
+
+    diagnostic.failureStage = 'navigation';
     page.on('response', response => {
-      if ([401, 403, 429].includes(response.status()) && /(^|\.)dtek-krem\.com\.ua$/.test(new URL(response.url()).hostname)) {
-        stopped ??= httpFailure(response.status());
-        page.close().catch(() => {});
-      }
+      const status = response.status();
+      if (stopped || !denials.includes(status) || !/(^|\.)dtek-krem\.com\.ua$/.test(new URL(response.url()).hostname)) return;
+      stopped = httpFailure(status);
+      diagnostic.deniedRequest = 'unknown';
+      try {
+        const request = response.request();
+        if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+          diagnostic.deniedRequest = 'document';
+          diagnostic.failureStage = 'navigation';
+        } else {
+          const form = lookupForm(request);
+          if (form === undefined) diagnostic.deniedRequest = 'resource';
+          else if (form && unique(form) && request === form.request) {
+            diagnostic.deniedRequest = 'lookup';
+            diagnostic.failureStage = form.stage;
+          }
+        }
+      } catch { /* Missing frame or request evidence must not prevent the stop. */ }
+      page.close().catch(() => {});
     });
     page.on('requestfailed', request => {
       try {
@@ -108,43 +193,59 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
     });
     const main = await timed(diagnostic, 'navigationMs', () => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 }));
     if (stopped || main?.status() !== 200) {
+      if (!stopped && denials.includes(main?.status())) diagnostic.deniedRequest = 'document';
       diagnostic.status = stopped ?? httpFailure(main?.status());
       return null;
     }
+    diagnostic.failureStage = 'readiness';
     if (page.url() !== url) return null;
-    const lookup = buildingLookup(inputs);
-    const endpoint = new URL('/ua/ajax', url).href;
-    let match, ambiguous = false;
-    // Count starts, including pending and cancelled duplicates. Only the exact form can identify our XHR.
+    // Count only observer-owned starts, including pending and cancelled duplicates.
     page.on('request', request => {
+      if (stopped) return;
       try {
-        if (request.resourceType() !== 'xhr' || request.method() !== 'POST'
-          || request.url() !== endpoint || request.frame() !== page.mainFrame()) return;
-        const data = request.postData();
-        if (data == null) ambiguous = true;
-        else if (data === lookup.data) {
-          if (match) ambiguous = true;
-          match = request;
+        const form = lookupForm(request);
+        if (form === null) ambiguous = true;
+        if (form && request.headers()['x-request-id'] === form.id) {
+          if (form.request) form.duplicate = true;
+          form.request = request;
+          diagnostic.failureStage = form.stage;
         }
       } catch { ambiguous = true; }
     });
-    const body = await timed(diagnostic, 'lookupMs', () => page.evaluate(selectBuilding, lookup));
-    if (stopped || body?.failure || body?.httpStatus !== undefined) {
-      const failed = body?.httpStatus === 0 && !ambiguous && networkErrors.has(match?.failure()?.errorText);
-      diagnostic.status = stopped ?? body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus));
+    body = await timed(diagnostic, 'lookupMs', () => page.evaluate(selectBuilding, lookup));
+    if (stopped) return null;
+    if (body?.failure || body?.httpStatus !== undefined) {
+      diagnostic.failureStage = body.failureStage ?? diagnostic.failureStage;
+      const form = body.failureStage === 'directory' ? directory : building;
+      if (denials.includes(body.httpStatus)) diagnostic.deniedRequest = unique(form) ? 'lookup' : 'unknown';
+      const failed = body.httpStatus === 0 && unique(form) && networkErrors.has(form.request.failure()?.errorText);
+      diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus));
       return null;
     }
-    return addressObservation(body, Date.now(), diagnostic);
+    if (page.url() !== url) {
+      diagnostic.failureStage = 'readiness';
+      return null;
+    }
+    observedAt = Date.now();
   } catch (error) {
-    if (stopped) diagnostic.status = stopped;
-    else if (diagnostic.navigationMs !== undefined && diagnostic.lookupMs === undefined) {
+    if (!stopped && diagnostic.navigationMs !== undefined && diagnostic.lookupMs === undefined) {
       if (error instanceof errors.TimeoutError) diagnostic.status = 'navigation_timeout';
       else if (navigationFailed) diagnostic.status = 'network_failure';
     }
     return null;
   } finally {
     await browser.close();
+    if (stopped) diagnostic.status = stopped;
   }
+
+  // The page can still report a denial or a duplicate while Chrome is shutting down.
+  if (stopped) return null;
+  diagnostic.failureStage = 'directory';
+  if (typeof body?.usedDirectory !== 'boolean' || body.usedDirectory && !verified(directory)) return null;
+  diagnostic.failureStage = 'request';
+  if (!verified(building)) return null;
+  diagnostic.failureStage = 'record';
+  return addressObservation(body, observedAt, diagnostic);
 }
 
 if (import.meta.main) {

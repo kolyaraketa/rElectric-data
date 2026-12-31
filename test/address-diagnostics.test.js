@@ -26,7 +26,7 @@ function logged(stage, diagnostic) {
 
 test('numeric secret masking cannot change public fields, values or JSON syntax', () => {
   const identifiers = ['0', '4', '03', '42', '429', '403', '143', '526'];
-  const metrics = { startupMs: 403, navigationMs: 14326, lookupMs: 429, totalMs: 15526, ageMs: 942966 };
+  const metrics = { deniedRequest: 'lookup', failureStage: 'request', startupMs: 403, navigationMs: 14326, lookupMs: 429, totalMs: 15526, ageMs: 942966 };
   for (const [stage, statuses] of [
     ['observe', ['ok', 'forbidden', 'rate_limited', 'server_error', 'other_http_error', 'lookup_timeout', 'invalid_response']],
     ['publish', ['stale', 'missing_transfer', 'invalid_transfer']],
@@ -58,9 +58,9 @@ test('duration and provider age buckets preserve slow operations and the expiry 
 
 test('diagnostics allow only known categories and bounded measurements', () => {
   const payload = { status: secret, startupMs: -1, navigationMs: NaN, lookupMs: 1.2, totalMs: Infinity,
-    ageMs: now, [secret]: secret, url: secret, toJSON: () => secret };
+    ageMs: now, failureStage: secret, deniedRequest: secret, [secret]: secret, url: secret, toJSON: () => secret };
   assert.deepEqual(logged('observe', payload), { event: 'address', stage: 'observe', status: 'unknown' });
-  assert.deepEqual(logged('publish', { status: 'stale', ageMs: 900000, totalMs: 10 }),
+  assert.deepEqual(logged('publish', { status: 'stale', ageMs: 900000, totalMs: 10, failureStage: 'record', deniedRequest: 'resource' }),
     { event: 'address', stage: 'publish', status: 'stale', providerAge: 'stale' });
   for (const value of [secret, null, {}, '10', 10n, 120001]) {
     assert.equal(logged('observe', { status: 'ok', startupMs: value }).startup, undefined);
@@ -71,7 +71,7 @@ test('diagnostics allow only known categories and bounded measurements', () => {
 
 test('capture diagnostics separate invalid, hidden, unsupported and stale evidence', () => {
   for (const [patch, status] of [
-    [{}, 'ok'], [{ result: false }, 'unavailable'], [{ showUserGroup: false }, 'unavailable'],
+    [{}, 'ok'], [{ result: false }, 'unavailable'], [{ showUserGroup: false }, 'ok'],
     [{ showCurOutageParam: secret }, 'invalid_response'], [{ selected: null }, 'invalid_response'],
     [{ updateTimestamp: secret }, 'invalid_response'], [{ updateTimestamp: '18:55 25.12.2026' }, 'stale'],
     [{ selected: { ...empty, sub_type_reason: ['GPV1.2'] } }, 'unsupported'],
@@ -119,6 +119,187 @@ test('a fresh input deferred by the clock guard cannot change the saved category
   assert.deepEqual(result.state.emergency.address, { ...active, supported: false });
 });
 
+function xhr(page, data, id) {
+  const request = {
+    resourceType: () => 'xhr', isNavigationRequest: () => false, frame: () => page.mainFrame(),
+    method: () => 'POST', url: () => new URL('/ua/ajax', page.url()).href, postData: () => data,
+    headers: () => ({ 'x-request-id': id }), redirectedFrom: () => null, redirectedTo: () => null,
+    failure: () => null, existingResponse: () => response,
+  };
+  const response = { request: () => request, status: () => 200, url: request.url, fromServiceWorker: () => false };
+  return request;
+}
+
+function lookupFixture(t) {
+  let elapsed;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(performance, 'now', () => elapsed);
+  const streets = { fixture: ['test street'] };
+  const meta = { 'meta[name="ajaxUrl"]': '/ua/ajax', 'meta[name="csrf-token"]': 'fixture' };
+  const querySelector = key => meta[key] && { content: meta[key] };
+  const globals = { location: {}, document: { querySelector },
+    window: { jQuery: {} }, DisconSchedule: undefined };
+  Object.assign(globalThis, globals);
+  t.after(() => { for (const key in globals) delete globalThis[key]; });
+
+  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1 } = {}) => {
+    const handlers = {}, main = {}, diagnostic = {};
+    const page = {
+      mainFrame: () => main, on(name, fn) { handlers[name] = fn; },
+      async goto(url) { location.href = url; return { status: () => 200 }; },
+      url: () => location.href, evaluate: (select, input) => select(input),
+      async close() { this.closed = true; },
+    };
+    elapsed = 0;
+    globalThis.DisconSchedule = fallback ? undefined : { streets };
+    document.title = '';
+    document.querySelector = querySelector;
+    function backgroundSuccess(data = 'method=getStreets') {
+      const background = xhr(page, data);
+      handlers.request(background);
+      handlers.response(background.existingResponse());
+    }
+    let target;
+    window.jQuery.ajax = ({ data, headers }) => {
+      const directory = data === 'method=getStreets';
+      const problem = (directory ? 'directory' : 'request') === stage ? fault : undefined;
+      const request = xhr(page, data, headers?.['X-Request-ID']);
+      const response = request.existingResponse();
+      if (problem === 'late duplicate') target = request;
+      if (problem === 'other form' || problem === 'substituted') request.postData = () => 'method=other';
+      if (problem === 'wrong id') request.headers = () => ({ 'x-request-id': 'unrelated' });
+      if (problem === 'wrong frame') request.frame = () => ({});
+      if (problem === 'unmarked') request.headers = () => ({});
+      if (problem === 'redirect in') request.redirectedFrom = () => ({});
+      if (problem === 'redirect out') request.redirectedTo = () => ({});
+      if (problem === 'failed') request.failure = () => ({ errorText: secret });
+      if (problem === 'no response') request.existingResponse = () => null;
+      if (problem === 'lost metadata') request.existingResponse = () => { throw Error(secret); };
+      if (problem === 'service worker') response.fromServiceWorker = () => true;
+      if (problem === 'wrong owner') response.request = () => ({ ...request });
+      if (problem === 'wrong endpoint') response.url = () => 'https://example.invalid/PRIVATE';
+      if (problem === 'wrong status') response.status = () => 503;
+      if (problem === 'background first') backgroundSuccess();
+      if (problem !== 'no request') handlers.request(request);
+      if (problem === 'during lookup') backgroundSuccess();
+      if (problem === 'substituted' || problem === 'denied with background') backgroundSuccess(data);
+      if (problem === 'denied with background') response.status = () => 403;
+      if (problem === 'duplicate') handlers.request({ ...request });
+      if (problem !== 'no response') handlers.response(response);
+      if (problem === 'background') {
+        const background = xhr(page, 'method=getStreets');
+        handlers.request(background);
+        handlers.response({ ...background.existingResponse(), status: () => 403 });
+      }
+      const payload = directory ? { result: true, streets } : { ...body, data: { target: empty } };
+      return { done(callback) {
+        elapsed = directory ? 9000 : duration;
+        if (problem === 'title') document.title = 'Access denied';
+        if (problem === 'iframe') document.querySelector = key => key.includes('_Incapsula_Resource') ? {} : querySelector(key);
+        if (problem === 'page changed') location.href += '?PRIVATE';
+        callback(payload, null, { status: 200 });
+        return this;
+      }, fail() {} };
+    };
+    const browser = { newPage: async () => page, async close() {
+      await Promise.resolve();
+      if (lateDenial) handlers.response({ status: () => lateDenial, url: page.url,
+        request: () => ({ isNavigationRequest: () => false, resourceType: () => 'image' }) });
+      if (fault === 'during shutdown') backgroundSuccess();
+      if (target) handlers.request({ ...target });
+    } };
+    const sample = await observe(['fixture', 'test street', 'target'], { chromium: { launch: async () => browser } }, diagnostic);
+    return { sample, entry: logged('observe', diagnostic), closed: page.closed };
+  };
+}
+
+test('denials arriving during asynchronous shutdown invalidate a pending recovery', async t => {
+  const run = lookupFixture(t);
+  const prior = { kind: 'local', generation: 1, at: now - 360000, updated: now - 360000, supported: true };
+  for (const [lateDenial, status] of [[401, 'unauthorized'], [403, 'forbidden'], [429, 'rate_limited']]) {
+    const { sample, entry, closed } = await run({ lateDenial });
+    assert.equal(sample, null);
+    assert.equal(entry.status, status);
+    assert.equal(entry.deniedRequest, 'resource');
+    assert.equal(entry.providerAge, undefined);
+    assert.equal(closed, true);
+    const state = { generation: 1, publishedAt: new Date(prior.at).toISOString(), emergency: { address: prior } };
+    const result = withAddress(state, { state, changed: false }, jobObservation(sample), now);
+    assert.deepEqual(result.state.emergency.address, { ...prior, supported: false });
+  }
+});
+
+test('successful callbacks require one owned, direct request and response for every lookup step', async t => {
+  const run = lookupFixture(t);
+  const accepted = [];
+  for (const [fallback, stage] of [[false, 'request'], [true, 'directory'], [true, 'request']]) {
+    assert.equal((await run({ fallback })).sample, ['normal', now - 300000, now].join(','));
+    for (const fault of ['no request', 'unmarked', 'wrong id', 'substituted', 'duplicate', 'other form', 'wrong frame', 'redirect in', 'redirect out',
+      'failed', 'no response', 'wrong owner', 'wrong endpoint', 'wrong status', 'late duplicate', 'service worker', 'lost metadata']) {
+      const { sample, entry } = await run({ fallback, stage, fault });
+      if (sample !== null || entry.status !== 'unknown' || entry.failureStage !== stage) accepted.push([fallback, stage, fault]);
+    }
+  }
+  assert.deepEqual(accepted, []);
+});
+
+test('a late challenge or page change rejects a successful building callback', async t => {
+  const run = lookupFixture(t);
+  for (const fallback of [false, true]) {
+    for (const fault of ['iframe', 'title', 'page changed']) {
+      const { sample, entry } = await run({ fallback, fault });
+      assert.equal(sample, null, fault);
+      assert.equal(entry.status, fault === 'page changed' ? 'unknown' : 'access_challenge');
+      assert.equal(entry.failureStage, 'readiness');
+    }
+  }
+});
+
+for (const [stage, fault] of [
+  ['directory', 'background first'], ['directory', 'during lookup'],
+  ['request', 'during lookup'], ['request', 'during shutdown'],
+]) {
+  test('untagged getStreets leaves the owned request intact (' + stage + ', ' + fault + ')', async t => {
+    const { sample, entry } = await lookupFixture(t)({ fallback: true, stage, fault });
+    assert.equal(sample, ['normal', now - 300000, now].join(','));
+    assert.equal(entry.status, 'ok');
+  });
+}
+
+test('an identical untagged success cannot obscure a tagged denial', async t => {
+  const run = lookupFixture(t);
+  for (const stage of ['directory', 'request']) {
+    const { sample, entry, closed } = await run({ fallback: true, stage, fault: 'denied with background' });
+    assert.equal(sample, null);
+    assert.equal(closed, true);
+    assert.equal(entry.status, 'forbidden');
+    assert.equal(entry.deniedRequest, 'lookup');
+    assert.equal(entry.failureStage, stage);
+  }
+});
+
+test('a background directory denial stops the inline lookup without claiming ownership', async t => {
+  const { sample, entry, closed } = await lookupFixture(t)({ fault: 'background' });
+  assert.equal(sample, null);
+  assert.equal(closed, true);
+  assert.equal(entry.status, 'forbidden');
+  assert.equal(entry.deniedRequest, 'unknown');
+  assert.equal(entry.failureStage, 'request');
+});
+
+test('directory and building callbacks share a strict twelve-second deadline', async t => {
+  const run = lookupFixture(t);
+  for (const fallback of [true, false]) {
+    assert.ok((await run({ fallback, duration: 11999 })).sample);
+    for (const duration of [12200, 12000]) {
+      const { sample, entry } = await run({ fallback, duration });
+      assert.equal(sample, null, String(duration));
+      assert.equal(entry.status, 'lookup_timeout');
+      assert.equal(entry.failureStage, 'request');
+    }
+  }
+});
+
 test('mocked observation stages report only supported diagnoses and timing buckets', async t => {
   t.mock.method(Date, 'now', () => now);
   class TimeoutError extends Error {}
@@ -127,9 +308,12 @@ test('mocked observation stages report only supported diagnoses and timing bucke
     ['network', 'network_failure'], ['exception', 'unknown'], ['lookup', 'unknown'],
     ['cancel', 'unknown'], ['frame', 'unknown'], ['unavailableFrame', 'unknown'], ['generic', 'unknown'],
     ['missingFailure', 'unknown'], ['otherUrl', 'unknown'], ['unrelated', 'unknown'],
-    ['stop', 'rate_limited'], [403, 'forbidden'], [503, 'server_error'], [401, 'other_http_error'],
+    ['stop', 'rate_limited'], [403, 'forbidden'], [503, 'server_error'], [401, 'unauthorized'],
     [{ httpStatus: 502 }, 'server_error'], [{ httpStatus: 0 }, 'unknown'], [{ failure: secret }, 'unknown'],
-    [{ failure: 'lookup_timeout' }, 'lookup_timeout'],
+    [{ failure: 'lookup_timeout', failureStage: 'request' }, 'lookup_timeout'],
+    [{ failure: 'invalid_response', failureStage: 'response' }, 'invalid_response'],
+    [{ failure: 'access_challenge', failureStage: 'readiness' }, 'access_challenge'],
+    [{ ...body, selected: null }, 'invalid_response'], [{ ...body, updateTimestamp: '18:55 25.12.2026' }, 'stale'],
   ]) {
     const handlers = {}, main = {};
     let url, closed = false;
@@ -159,10 +343,15 @@ test('mocked observation stages report only supported diagnoses and timing bucke
         if (navigationFailures.includes(scenario) || scenario === 'exception') throw Error(secret);
         return { status: () => typeof scenario === 'number' ? scenario : 200 };
       },
-      async evaluate() {
+      async evaluate(_, { data, requestId }) {
         if (scenario === 'stop') handlers.response({ status: () => 429, url: () => url + '?token=PRIVATE' });
         if (scenario === 'stop' || scenario === 'lookup') throw Error(secret);
-        return typeof scenario === 'object' ? scenario : body;
+        const result = typeof scenario === 'object' ? scenario : body;
+        if (!result.result) return result;
+        const request = xhr(this, data, requestId);
+        handlers.request(request);
+        handlers.response(request.existingResponse());
+        return { ...result, usedDirectory: false };
       },
     };
     const chromium = { async launch() {
@@ -176,9 +365,68 @@ test('mocked observation stages report only supported diagnoses and timing bucke
     assert.equal(closed, scenario !== 'launch');
     const entry = logged('observe', diagnostic);
     assert.equal(entry.status, status);
+    if (scenario === 'success') assert.equal(entry.failureStage, undefined);
+    if (scenario === 403 || scenario === 401) assert.equal(entry.deniedRequest, 'document');
+    if (scenario === 'stop') assert.equal(entry.deniedRequest, 'unknown');
+    if (scenario?.failureStage) assert.equal(entry.failureStage, scenario.failureStage);
+    if (scenario?.result) assert.equal(entry.failureStage, 'record');
     assert.ok(entry.startup);
     assert.equal(Boolean(entry.navigation), closed);
     if (scenario === 'success' || scenario === 'lookup') assert.ok(entry.lookup);
+  }
+});
+
+test('the first DTEK denial closes the page and identifies only a proven request', async () => {
+  for (const [kind, code, origin, stage] of [
+    ['document', 403, 'document', 'navigation'], ['style', 403, 'resource', 'navigation'],
+    ['frame', 403, 'resource', 'navigation'], ['missing', 403, 'unknown', 'navigation'],
+    ['lookup', 403, 'lookup', 'request'], ['directory', 403, 'lookup', 'directory'],
+    ['duplicate', 403, 'unknown', 'request'], ['other', 403, 'resource', 'request'],
+    ['unreadable', 403, 'unknown', 'readiness'],
+    ['document', 401, 'document', 'navigation'], ['lookup', 429, 'lookup', 'request'],
+  ]) {
+    const handlers = {}, main = {};
+    let closed = false;
+    const page = {
+      on(name, fn) { handlers[name] = fn; },
+      mainFrame: () => main,
+      async close() { closed = true; },
+      async goto(url) {
+        this.url = () => url;
+        if (stage === 'navigation') deny({ isNavigationRequest: () => kind !== 'style',
+          frame: () => kind === 'frame' ? {} : main, resourceType: () => 'document' });
+        return { status: () => 200 };
+      },
+      async evaluate(_, { data, requestId, directoryId }) {
+        const request = kind === 'directory' ? xhr(this, 'method=getStreets', directoryId) : xhr(this, data, requestId);
+        if (kind === 'unreadable') request.postData = () => null;
+        handlers.request(request);
+        if (kind === 'duplicate') handlers.request({ ...request });
+        if (kind === 'other') {
+          const other = { ...request, postData: () => 'method=other' };
+          handlers.request(other);
+          deny(other);
+        }
+        try { deny(request); }
+        finally {
+          handlers.request({ ...request, postData: () => kind === 'directory' ? data : 'method=getStreets' });
+        }
+      },
+    };
+    function deny(request) {
+      handlers.response({ status: () => code, url: () => request.url?.() ?? page.url() + '?PRIVATE',
+        request() { if (kind === 'missing') throw Error(secret); return request; } });
+      handlers.response({ status: () => 401, url: page.url });
+      throw Error(secret);
+    }
+    const chromium = { launch: async () => ({ newPage: async () => page, close: async () => {} }) };
+    const diagnostic = {};
+    assert.equal(await observe([secret, secret, secret], { chromium, errors: {} }, diagnostic), null);
+    const entry = logged('observe', diagnostic);
+    assert.ok(closed, kind);
+    assert.equal(entry.status, code === 403 ? 'forbidden' : code === 429 ? 'rate_limited' : 'unauthorized');
+    assert.equal(entry.deniedRequest, origin, kind);
+    assert.equal(entry.failureStage, stage, kind);
   }
 });
 
@@ -213,17 +461,16 @@ test('only a uniquely attributable lookup transport failure is reported', async 
     ['unrelated request alone', [['other', reset]], 'unknown'],
   ]) {
     let calls = 0;
-    window.jQuery.ajax = ({ data }) => {
+    window.jQuery.ajax = ({ data, headers }) => {
       calls++;
       const pending = [];
       for (const [kind, code, immediate] of events) {
         let failure = null;
-        const request = {
-          isNavigationRequest: () => false, method: () => 'POST', resourceType: () => 'xhr',
-          url: () => new URL('/ua/ajax', page.url()).href, frame: () => kind === 'frame' ? {} : main,
-          postData: () => kind === 'other' ? data.replace('PRIVATE', 'unrelated') : kind === 'missing' ? null : data,
-          failure: () => failure,
-        };
+        const request = xhr(page, data, headers['X-Request-ID']);
+        if (kind === 'frame') request.frame = () => ({});
+        if (kind === 'other') request.postData = () => data.replace('PRIVATE', 'unrelated');
+        if (kind === 'missing') request.postData = () => null;
+        request.failure = () => failure;
         handlers.request?.(request);
         if (!code) continue;
         const fail = () => { failure = { errorText: code }; handlers.requestfailed(request); };
