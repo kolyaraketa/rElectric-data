@@ -233,7 +233,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
     ['denied with background', 'forbidden'], ['title', 'access_challenge'],
     ['wrong id', 'unknown'], ['meter', 'ok'], ['filter', 'resource_filter_failed']]) {
     const calls = [];
-    let endpoint, options, context, patterns, paused;
+    let endpoint, options, context, patterns, paused, adFilter;
     const connect = (browser, page, url, settings) => {
       endpoint = url;
       options = settings;
@@ -254,6 +254,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
         on(name, handler) { if (name === 'Fetch.requestPaused') paused = handler; },
         async send(name, params) {
           calls.push(name);
+          if (name === 'Unblocker.enableAdBlock') adFilter = params;
           if (name === 'Fetch.enable') patterns = params.patterns;
           if (name === 'Captcha.setAutoSolve' || name === 'Fetch.failRequest') throw Error(secret);
           if (name === 'Proxy.getGeolocation') return { result: { country: scenario === 'country' ? 'us' : 'ua',
@@ -276,8 +277,9 @@ test('Browser API filters page assets before the UA lookup and reports provision
     assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 30000 });
     assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
     assert.equal(typeof paused, 'function');
-    assert.deepEqual(patterns, ['Image', 'Font', 'Media', 'Stylesheet', 'Script'].map(resourceType => ({ resourceType })));
-    const expected = ['Fetch.enable', 'https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
+    assert.deepEqual(adFilter, { version: '2', mode: 'full' });
+    assert.deepEqual(patterns, ['Image', 'Font', 'Media', 'Stylesheet'].map(resourceType => ({ resourceType })));
+    const expected = ['Unblocker.enableAdBlock', 'Fetch.enable', 'https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
     if (!['country', 'missing'].includes(scenario)) expected.push('lookup');
     if (scenario === 'filter') {
       expected.push('Fetch.failRequest');
@@ -296,7 +298,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
   }
 });
 
-test('Browser API skips presentation and analytics, keeping form, security and data requests', async () => {
+test('the resource filter never intercepts form, script or data requests by URL', async () => {
   const remote = browserApi(managed, {});
   const sent = [];
   let paused;
@@ -314,12 +316,6 @@ test('Browser API skips presentation and analytics, keeping form, security and d
       assert.deepEqual(sent.at(-1), block ? ['Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }]
         : ['Fetch.continueRequest', { requestId }]);
     }
-    for (const path of ['jquery.min.js', 'yii.js', 'schedule.js', '_Incapsula_Resource', 'captcha.js', 'main.js', 'bootstrap.min.js']) {
-      await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.dtek-krem.com.ua/js/' + path } });
-      assert.equal(sent.at(-1)[0], ['bootstrap.min.js', 'main.js'].includes(path) ? 'Fetch.failRequest' : 'Fetch.continueRequest');
-    }
-    await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.googletagmanager.com/gtm.js' } });
-    assert.equal(sent.at(-1)[0], 'Fetch.failRequest');
   } finally { await remote.close(); }
 });
 
@@ -393,7 +389,7 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
 
 test('Browser API setup errors report the failed stage, close once and stop before navigation', async t => {
   const run = lookupFixture(t);
-  const stages = ['browser_page', 'browser_version', 'cdp_session', 'resource_filter'];
+  const stages = ['browser_page', 'browser_version', 'cdp_session', 'ad_filter', 'resource_filter'];
   for (const failure of stages) {
     const calls = [];
     function step(stage, value) {
@@ -405,7 +401,9 @@ test('Browser API setup errors report the failed stage, close once and stop befo
       browser.newPage = async () => step('browser_page', page);
       browser.version = () => step('browser_version', '145.0.1.2');
       page.context = () => ({ newCDPSession: async () => step('cdp_session', {
-        on() {}, async send(command) { step(command === 'Fetch.enable' ? 'resource_filter' : command); },
+        on() {}, async send(command) {
+          step(({ 'Unblocker.enableAdBlock': 'ad_filter', 'Fetch.enable': 'resource_filter' })[command] ?? command);
+        },
       }) });
       page.goto = async () => step('navigation');
       browser.close = async () => step('close');
@@ -413,7 +411,7 @@ test('Browser API setup errors report the failed stage, close once and stop befo
     };
     const { sample, launches, entry } = await run({ env: managed, connect });
     const expected = stages.slice(0, stages.indexOf(failure) + 1);
-    if (failure === 'resource_filter') expected.push('Browser.getBandwidth');
+    if (['ad_filter', 'resource_filter'].includes(failure)) expected.push('Browser.getBandwidth');
     assert.deepEqual(calls, [...expected, 'close']);
     assert.deepEqual(launches, []);
     assert.equal(sample, null);
@@ -782,11 +780,11 @@ test('Browser API termination closes once even when metering stalls', async () =
   await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
   const terminate = process.listeners('SIGTERM').find(listener => !prior.includes(listener));
   terminate();
-  assert.deepEqual(calls, ['Fetch.enable', 'Browser.getBandwidth']);
+  assert.deepEqual(calls, ['Unblocker.enableAdBlock', 'Fetch.enable', 'Browser.getBandwidth']);
   const timeout = setTimeout(() => assert.fail('shutdown exceeded grace'), 4900);
   try {
     await remote.close();
-    assert.deepEqual(calls, ['Fetch.enable', 'Browser.getBandwidth', 'close']);
+    assert.deepEqual(calls, ['Unblocker.enableAdBlock', 'Fetch.enable', 'Browser.getBandwidth', 'close']);
     assert.deepEqual(process.listeners('SIGTERM'), prior);
   } finally { clearTimeout(timeout); }
 });

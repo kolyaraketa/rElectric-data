@@ -7,7 +7,7 @@ const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_ti
   'meter_unavailable', 'not_fresh', 'session_ended',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
-const failureStages = new Set(['browser_connect', 'connect_timeout', 'browser_page', 'browser_version', 'cdp_session', 'resource_filter', 'interval',
+const failureStages = new Set(['browser_connect', 'connect_timeout', 'browser_page', 'browser_version', 'cdp_session', 'ad_filter', 'resource_filter', 'interval',
   'navigation', 'readiness', 'directory', 'request', 'response', 'record']);
 const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
 

@@ -8,15 +8,6 @@ export function checkCount(env) {
   return /^(?:[1-9]|1[01])$/.test(raw) ? Number(raw) : 0;
 }
 
-function optionalScript(url) {
-  const asset = URL.parse(url);
-  if (!asset) return false;
-  if (asset.origin === 'https://www.dtek-krem.com.ua'
-    && /\/(?:main|vendor[s]?|app|bundle|common|site|plugins|frontend)(?:[.-](?:min|bundle|[a-f0-9]{6,}))*\.js$/i.test(asset.pathname)) return true;
-  if (/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|maps\.googleapis\.com|maps\.gstatic\.com|connect\.facebook\.net|hotjar\.com|clarity\.ms|youtube\.com)$/.test(asset.hostname)) return true;
-  return /\/(?:jquery[.-])?(?:swiper|slick|bootstrap|select2|fancybox|owl\.carousel|inputmask|moment|highcharts|chart|leaflet|lightbox|flatpickr|datepicker|aos|wow|popper)(?:[.-][\w.-]+)?\.js$/i.test(asset.pathname);
-}
-
 // Only the explicitly selected diagnostic can open a managed browser.
 export function browserApi(env, diagnostic, sleep = wait) {
   const { BRIGHT_DATA_BROWSER_USERNAME: user, BRIGHT_DATA_BROWSER_PASSWORD: password } = env;
@@ -50,17 +41,19 @@ export function browserApi(env, diagnostic, sleep = wait) {
     evidence.version = browser.version();
     diagnostic.failureStage = 'cdp_session';
     client = await page.context().newCDPSession(page);
+    diagnostic.failureStage = 'ad_filter';
+    await client.send('Unblocker.enableAdBlock', { version: '2', mode: 'full' });
     diagnostic.failureStage = 'resource_filter';
-    client.on('Fetch.requestPaused', async ({ requestId, resourceType, request }) => {
+    client.on('Fetch.requestPaused', async ({ requestId, resourceType }) => {
       try {
-        if (blockedTypes.includes(resourceType) || resourceType === 'Script' && optionalScript(request.url)) {
+        if (blockedTypes.includes(resourceType)) {
           await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         } else await client.send('Fetch.continueRequest', { requestId });
       } catch {
         if (!closing && !page.isClosed()) onFilterError();
       }
     });
-    await client.send('Fetch.enable', { patterns: [...blockedTypes, 'Script'].map(resourceType => ({ resourceType })) });
+    await client.send('Fetch.enable', { patterns: blockedTypes.map(resourceType => ({ resourceType })) });
   }
 
   // Leave time for disconnection during the five-second termination grace.
