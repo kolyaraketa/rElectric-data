@@ -2,11 +2,11 @@ import { writeSync } from 'node:fs';
 
 const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'unauthorized', 'forbidden', 'rate_limited',
   'invalid_route', 'invalid_proxy', 'invalid_proxy_credentials', 'unsupported_proxy_protocol', 'unsupported_proxy_auth',
-  'proxy_failure', 'observation_timeout', 'invalid_browser_api', 'browser_setup_failed', 'location_unverified',
+  'proxy_failure', 'observation_timeout', 'invalid_browser_api', 'browser_setup_failed', 'resource_filter_failed', 'location_unverified',
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
-const failureStages = new Set(['browser_page', 'browser_version', 'cdp_session',
+const failureStages = new Set(['browser_page', 'browser_version', 'cdp_session', 'resource_filter',
   'navigation', 'readiness', 'directory', 'request', 'response', 'record']);
 const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
 
@@ -39,8 +39,15 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
         const encode = value => String(value).replace(/\d/g, digit => '~' + 'ABCDEFGHIJ'[digit]);
         if (typeof data.version === 'string' && /^\d{1,4}(\.\d{1,6}){3}$/.test(data.version)) fields.version = encode(data.version);
         if (typeof data.country === 'string' && /^[A-Z]{2}$/.test(data.country)) fields.country = data.country;
-        for (const key of ['asn', 'ipVersion', 'provisionalBytes', 'warmupBytes', 'overheadBytes']) {
+        for (const key of ['asn', 'ipVersion', 'provisionalBytes', 'payloadBytes', 'warmupBytes', 'overheadBytes',
+          'sessionBytes', 'clientHiddenBytes']) {
           if (Number.isSafeInteger(data[key]) && data[key] >= 0) fields[key] = encode(data[key]);
+        }
+        for (const key of ['sessionBreakdown', 'warmupBreakdown']) {
+          for (const type of ['document', 'script', 'stylesheet', 'image', 'font', 'media', 'other']) {
+            const bytes = data[key]?.[type];
+            if (Number.isSafeInteger(bytes) && bytes >= 0) (fields[key] ??= {})[type] = encode(bytes);
+          }
         }
       }
     }

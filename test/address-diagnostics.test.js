@@ -225,14 +225,14 @@ const credentials = { DTEK_PROXY_USERNAME: 'PRIVATE_USER', DTEK_PROXY_PASSWORD: 
 const managed = { BRIGHT_DATA_FREE_CHECK: 'true', BRIGHT_DATA_BROWSER_USERNAME: 'brd-customer-PRIVATE-zone-test',
   BRIGHT_DATA_BROWSER_PASSWORD: 'PRIVATE:@/?' };
 
-test('Browser API reaches the UA lookup with zone confirmation and no session solver command', async t => {
+test('Browser API filters only images, fonts and media before the UA lookup and reports provisional bytes', async t => {
   const run = lookupFixture(t);
   const listeners = process.listenerCount('SIGTERM');
   for (const [scenario, status] of [['success', 'ok'], ['country', 'location_unverified'], ['missing', 'location_unverified'],
     ['denied with background', 'forbidden'], ['title', 'access_challenge'],
-    ['wrong id', 'unknown'], ['meter', 'ok']]) {
+    ['wrong id', 'unknown'], ['meter', 'ok'], ['filter', 'resource_filter_failed']]) {
     const calls = [];
-    let endpoint, options, context;
+    let endpoint, options, context, patterns, paused;
     const connect = (browser, page, url, settings) => {
       endpoint = url;
       options = settings;
@@ -240,18 +240,31 @@ test('Browser API reaches the UA lookup with zone confirmation and no session so
       browser.newPage = async values => { context = values; return page; };
       const { goto, evaluate } = page, { close } = browser;
       page.goto = url => { calls.push(url); return goto(url); };
-      page.evaluate = (...args) => { calls.push('lookup'); return evaluate(...args); };
+      page.isClosed = () => Boolean(page.closed);
+      page.evaluate = async (...args) => {
+        calls.push('lookup');
+        const body = await evaluate(...args);
+        if (scenario === 'filter') await paused({ requestId: secret, resourceType: 'Image' });
+        return body;
+      };
       browser.close = () => { calls.push('close'); return close(); };
-      page.context = () => ({ newCDPSession: async () => ({ async send(name) {
-        calls.push(name);
-        if (name === 'Captcha.setAutoSolve') throw Error(secret);
-        if (name === 'Proxy.getGeolocation') return { result: { country: scenario === 'country' ? 'us' : 'ua',
-          ip_version: 4, asn: scenario === 'missing' ? {} : { asnum: 123 }, ip: secret, geo: secret } };
-        if (name === 'Browser.getBandwidth') {
-          if (scenario === 'meter') throw Error(secret);
-          return { bandwidth: { total: 120, overhead_bytes: 12, before_session: 34, extra: secret } };
-        }
-      } }) });
+      page.context = () => ({ newCDPSession: async () => ({
+        on(name, handler) { if (name === 'Fetch.requestPaused') paused = handler; },
+        async send(name, params) {
+          calls.push(name);
+          if (name === 'Fetch.enable') patterns = params.patterns;
+          if (name === 'Captcha.setAutoSolve' || name === 'Fetch.failRequest') throw Error(secret);
+          if (name === 'Proxy.getGeolocation') return { result: { country: scenario === 'country' ? 'us' : 'ua',
+            ip_version: 4, asn: scenario === 'missing' ? {} : { asnum: 123 }, ip: secret, geo: secret } };
+          if (name === 'Browser.getBandwidth') {
+            if (scenario === 'meter') throw Error(secret);
+            return { bandwidth: { total: 120, payload_bytes: 108, overhead_bytes: 12, before_session: 34,
+              session_bytes: 70, client_hidden_bytes: 4, extra: secret,
+              session_breakdown: { document: 10, script: 42, stylesheet: 8, image: 0, font: 0, media: 0, other: 10, url: secret },
+              before_session_breakdown: { image: 34, [secret]: 99 } } };
+          }
+        },
+      }) });
       return browser;
     };
     const { launches, entry, sample } = await run({ connect, env: managed, fault: scenario, fallback: true });
@@ -260,21 +273,51 @@ test('Browser API reaches the UA lookup with zone confirmation and no session so
     const basic = Buffer.from(managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-ua:' + managed.BRIGHT_DATA_BROWSER_PASSWORD).toString('base64');
     assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 15000 });
     assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
-    const expected = ['https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
+    assert.equal(typeof paused, 'function');
+    assert.deepEqual(patterns, ['Image', 'Font', 'Media'].map(resourceType => ({ resourceType })));
+    const expected = ['Fetch.enable', 'https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
     if (!['country', 'missing'].includes(scenario)) expected.push('lookup');
+    if (scenario === 'filter') {
+      expected.push('Fetch.failRequest');
+      assert.equal(entry.failureStage, 'resource_filter');
+    }
     assert.deepEqual(calls, [...expected, 'Browser.getBandwidth', 'close']);
     assert.equal(process.listenerCount('SIGTERM'), listeners);
     assert.equal(entry.status, status, scenario);
     assert.equal(sample, status === 'ok' ? ['normal', now - 300000, now].join(',') : null);
     assert.deepEqual(entry.browserApi, { version: '~B~E~F.~A.~B.~C',
       ...(scenario === 'missing' ? {} : { country: scenario === 'country' ? 'US' : 'UA', asn: '~B~C~D', ipVersion: '~E' }),
-      ...(scenario === 'meter' ? {} : { provisionalBytes: '~B~C~A', overheadBytes: '~B~C', warmupBytes: '~D~E' }) });
+      ...(scenario === 'meter' ? {} : { provisionalBytes: '~B~C~A', payloadBytes: '~B~A~I', overheadBytes: '~B~C',
+        warmupBytes: '~D~E', sessionBytes: '~H~A', clientHiddenBytes: '~E',
+        sessionBreakdown: { document: '~B~A', script: '~E~C', stylesheet: '~I', image: '~A', font: '~A', media: '~A', other: '~B~A' },
+        warmupBreakdown: { image: '~D~E' } }) });
   }
+});
+
+test('only dispensable CDP request types are aborted, independent of URL', async () => {
+  const remote = browserApi(managed, {});
+  const sent = [];
+  let paused;
+  const client = {
+    on(event, handler) { if (event === 'Fetch.requestPaused') paused = handler; },
+    async send(command, params) { sent.push([command, params]); },
+  };
+  await remote.connect({ connectOverCDP: async () => ({ version: () => '145.0.1.2', async close() {} }) });
+  try {
+    await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
+    for (const resourceType of ['Image', 'Font', 'Media', 'Document', 'Stylesheet', 'Script', 'XHR', 'Fetch', 'Other']) {
+      const requestId = 'PRIVATE-' + resourceType;
+      const block = ['Image', 'Font', 'Media'].includes(resourceType);
+      await paused({ requestId, resourceType, request: { url: block ? '/asset' : '/ua/ajax?name=image.png' } });
+      assert.deepEqual(sent.at(-1), block ? ['Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }]
+        : ['Fetch.continueRequest', { requestId }]);
+    }
+  } finally { await remote.close(); }
 });
 
 test('Browser API setup errors report the failed stage, close once and stop before navigation', async t => {
   const run = lookupFixture(t);
-  const stages = ['browser_page', 'browser_version', 'cdp_session'];
+  const stages = ['browser_page', 'browser_version', 'cdp_session', 'resource_filter'];
   for (const failure of stages) {
     const calls = [];
     function step(stage, value) {
@@ -285,13 +328,17 @@ test('Browser API setup errors report the failed stage, close once and stop befo
     const connect = (browser, page) => {
       browser.newPage = async () => step('browser_page', page);
       browser.version = () => step('browser_version', '145.0.1.2');
-      page.context = () => ({ newCDPSession: async () => step('cdp_session') });
+      page.context = () => ({ newCDPSession: async () => step('cdp_session', {
+        on() {}, async send(command) { step(command === 'Fetch.enable' ? 'resource_filter' : command); },
+      }) });
       page.goto = async () => step('navigation');
       browser.close = async () => step('close');
       return browser;
     };
     const { sample, launches, entry } = await run({ env: managed, connect });
-    assert.deepEqual(calls, [...stages.slice(0, stages.indexOf(failure) + 1), 'close']);
+    const expected = stages.slice(0, stages.indexOf(failure) + 1);
+    if (failure === 'resource_filter') expected.push('Browser.getBandwidth');
+    assert.deepEqual(calls, [...expected, 'close']);
     assert.deepEqual(launches, []);
     assert.equal(sample, null);
     assert.equal(entry.status, 'browser_setup_failed');
@@ -313,7 +360,9 @@ test('Browser API is opt-in, rejects mixed routes and never retries failed conne
   await assert.rejects(run({ env: managed, connect }), { message: 'Browser launch failed' });
   assert.equal(attempts, 1);
   assert.deepEqual(logged('observe', { browserApi: { version: secret, country: secret, asn: secret,
-    provisionalBytes: -1, ip: secret, session: secret, overheadBytes: NaN, warmupBytes: Infinity } }).browserApi, {});
+    provisionalBytes: -1, ip: secret, session: secret, overheadBytes: NaN, warmupBytes: Infinity,
+    clientHiddenBytes: secret, sessionBytes: '123', payloadBytes: 0.5, warmupBreakdown: { image: -1, other: 2 ** 53 },
+    sessionBreakdown: { [secret]: 42, script: secret, document: null, other: {}, toJSON: () => secret } } }).browserApi, {});
 });
 
 test('one sandboxed launch routes the page and both owned requests with no proxy environment', async t => {
@@ -647,18 +696,18 @@ test('Browser API termination closes once even when metering stalls', async () =
   const calls = [];
   const browser = { version: () => '145.0.1.2', close: async () => { calls.push('close'); } };
   await remote.connect({ connectOverCDP: async () => browser });
-  const client = { async send(name) {
+  const client = { on() {}, async send(name) {
     calls.push(name);
     if (name === 'Browser.getBandwidth') return new Promise(() => {});
   } };
   await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
   const terminate = process.listeners('SIGTERM').find(listener => !prior.includes(listener));
   terminate();
-  assert.deepEqual(calls, ['Browser.getBandwidth']);
+  assert.deepEqual(calls, ['Fetch.enable', 'Browser.getBandwidth']);
   const timeout = setTimeout(() => assert.fail('shutdown exceeded grace'), 4900);
   try {
     await remote.close();
-    assert.deepEqual(calls, ['Browser.getBandwidth', 'close']);
+    assert.deepEqual(calls, ['Fetch.enable', 'Browser.getBandwidth', 'close']);
     assert.deepEqual(process.listeners('SIGTERM'), prior);
   } finally { clearTimeout(timeout); }
 });

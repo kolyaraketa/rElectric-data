@@ -194,7 +194,13 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
     diagnostic.status = remote ? 'browser_setup_failed' : 'unknown';
     if (remote) diagnostic.failureStage = 'browser_page';
     const page = await browser.newPage({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
-    await remote?.configure(page);
+    await remote?.configure(page, () => {
+      if (stopped) return;
+      stopped = 'resource_filter_failed';
+      diagnostic.failureStage = 'resource_filter';
+      remote.measure();
+      page.close().catch(() => {});
+    });
     diagnostic.status = 'unknown';
     function stopProxy() {
       stopped = 'proxy_failure';

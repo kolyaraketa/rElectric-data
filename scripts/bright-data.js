@@ -1,5 +1,7 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
+const blockedTypes = ['Image', 'Font', 'Media'];
+
 // Only the explicitly selected diagnostic can open a managed browser.
 export function browserApi(env, diagnostic) {
   const { BRIGHT_DATA_BROWSER_USERNAME: user, BRIGHT_DATA_BROWSER_PASSWORD: password } = env;
@@ -20,11 +22,23 @@ export function browserApi(env, diagnostic) {
     return browser;
   }
 
-  async function configure(page) {
+  async function configure(page, onFilterError) {
     diagnostic.failureStage = 'browser_version';
     evidence.version = browser.version();
     diagnostic.failureStage = 'cdp_session';
     client = await page.context().newCDPSession(page);
+    diagnostic.failureStage = 'resource_filter';
+    client.on('Fetch.requestPaused', async ({ requestId, resourceType }) => {
+      try {
+        if (blockedTypes.includes(resourceType)) {
+          await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+        } else await client.send('Fetch.continueRequest', { requestId });
+      } catch {
+        if (!closing && !page.isClosed()) onFilterError();
+      }
+    });
+    // Match by type so document, script and lookup requests never need interception.
+    await client.send('Fetch.enable', { patterns: blockedTypes.map(resourceType => ({ resourceType })) });
   }
 
   // Leave time for disconnection during the five-second termination grace.
@@ -50,8 +64,13 @@ export function browserApi(env, diagnostic) {
     measurement ??= read('Browser.getBandwidth');
     const bytes = (await measurement)?.bandwidth;
     evidence.provisionalBytes = bytes?.total;
+    evidence.payloadBytes = bytes?.payload_bytes;
     evidence.warmupBytes = bytes?.before_session;
     evidence.overheadBytes = bytes?.overhead_bytes;
+    evidence.sessionBytes = bytes?.session_bytes;
+    evidence.clientHiddenBytes = bytes?.client_hidden_bytes;
+    evidence.sessionBreakdown = bytes?.session_breakdown;
+    evidence.warmupBreakdown = bytes?.before_session_breakdown;
   }
 
   function close() {
