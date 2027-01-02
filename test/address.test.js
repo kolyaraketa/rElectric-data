@@ -383,7 +383,10 @@ test('neutral checks retain only verified exit fields and comparisons stop on ra
     if (id === 1) return;
     return { ip: '192.0.2.' + id, country: id ? 'UA' : 'US', asn: id === 4 ? 64501 : 64500 };
   };
-  for (const [stop, order] of [[false, [0, 2, 0, 4, 0]], [true, [0, 2]]]) {
+  const all = [];
+  await compare(async id => ({ ip: '192.0.2.' + id, country: 'UA', asn: 64500 + id }), id => all.push(id));
+  assert.deepEqual(all, [0, 1, 0, 2, 0, 3, 0]);
+  for (const [stop, order] of [[false, [0, 2, 0, 3, 0, 4, 0]], [true, [0, 2]]]) {
     const seen = [];
     await compare(check, (id, env) => {
       assert.deepEqual(Object.keys(env), id ? ['DTEK_PROXY_SERVER'] : []);

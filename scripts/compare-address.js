@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { setTimeout as wait } from 'node:timers/promises';
 import { browserOptions } from './observe-address.js';
 
 // Fixed inventory for this manual experiment only. A listing does not establish egress.
@@ -83,7 +82,7 @@ export async function compare(check, observe) {
   const first = await check(0, {});
   const baseline = observe(0, {});
   if (['launch_failed', 'internal_error'].includes(baseline)) return;
-  let limited = baseline === 'rate_limited', repeat, control = false;
+  let limited = baseline === 'rate_limited', control = false;
   const networks = new Set();
   for (const [index, server] of candidates.entries()) {
     if (index >= 3 && networks.size >= 2) break;
@@ -91,27 +90,15 @@ export async function compare(check, observe) {
     const exit = await check(id, env);
     if (limited || !exit || exit.ip === first?.ip) continue;
     if (exit.country === 'UA') {
-      if (networks.size >= 2 || networks.has(exit.asn)) continue;
+      if (index >= 3 && networks.has(exit.asn)) continue;
       networks.add(exit.asn);
     } else if (control) continue;
     else control = true;
-    const time = Date.now();
     const status = observe(id, env);
     if (status === 'rate_limited') { limited = true; continue; }
     await check(0, {});
-    const after = observe(0, {});
-    limited = after === 'rate_limited';
-    if (exit.country === 'UA' && status === 'ok' && baseline !== 'ok' && after !== 'ok') {
-      repeat ??= { id, env, time, exit };
-    }
+    limited = observe(0, {}) === 'rate_limited';
   }
-  if (limited || !repeat) return;
-  await wait(Math.max(0, repeat.time + 300_000 - Date.now()));
-  if (!await check(0, {}) || observe(0, {}) === 'rate_limited') return;
-  const exit = await check(repeat.id, repeat.env);
-  if (exit?.country !== 'UA' || exit.ip !== repeat.exit.ip || observe(repeat.id, repeat.env) === 'rate_limited') return;
-  await check(0, {});
-  observe(0, {});
 }
 
 if (import.meta.main) {
