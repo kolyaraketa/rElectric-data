@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { reportAddress } from '../src/address-diagnostics.js';
 import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { observe } from '../scripts/observe-address.js';
+import { browserApi } from '../scripts/bright-data.js';
 
 const secret = 'PRIVATE_PLACEHOLDER\n::warning::https://example.invalid/?token=PRIVATE';
 const now = Date.parse('2026-12-25T17:10:00Z');
@@ -143,7 +144,7 @@ function lookupFixture(t) {
   Object.assign(globalThis, globals);
   t.after(() => { for (const key in globals) delete globalThis[key]; });
 
-  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1, env } = {}) => {
+  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1, env, connect } = {}) => {
     const handlers = {}, main = {}, diagnostic = {};
     const page = {
       mainFrame: () => main, on(name, fn) { handlers[name] = fn; },
@@ -211,14 +212,87 @@ function lookupFixture(t) {
       if (target) handlers.request({ ...target });
     } };
     const launches = [];
-    const chromium = { async launch(options) { launches.push(options); return browser; } };
-    const sample = await observe(['fixture', 'test street', 'target'], { chromium }, diagnostic, env);
+    const chromium = { async launch(options) { launches.push(options); return browser; },
+      connectOverCDP: (url, options) => connect(browser, page, url, options) };
+    const remote = connect && browserApi(env, diagnostic);
+    const sample = await observe(['fixture', 'test street', 'target'], { chromium }, diagnostic, env, remote);
     return { sample, entry: logged('observe', diagnostic), closed: page.closed, launches };
   };
 }
 
 const server = 'http://private.invalid:8080';
 const credentials = { DTEK_PROXY_USERNAME: 'PRIVATE_USER', DTEK_PROXY_PASSWORD: 'PRIVATE_PASSWORD' };
+const managed = { BRIGHT_DATA_FREE_CHECK: 'true', BRIGHT_DATA_BROWSER_USERNAME: 'brd-customer-PRIVATE-zone-test',
+  BRIGHT_DATA_BROWSER_PASSWORD: 'PRIVATE:@/?' };
+
+test('Browser API uses one UA CDP handshake, the real lookup and bounded provider evidence', async t => {
+  const run = lookupFixture(t);
+  const listeners = process.listenerCount('SIGTERM');
+  for (const [scenario, status] of [['success', 'ok'], ['country', 'location_unverified'], ['missing', 'location_unverified'],
+    ['solver', 'browser_setup_failed'], ['denied with background', 'forbidden'], ['title', 'access_challenge'],
+    ['wrong id', 'unknown'], ['meter', 'ok']]) {
+    const calls = [];
+    let endpoint, options, context, solver;
+    const connect = (browser, page, url, settings) => {
+      endpoint = url;
+      options = settings;
+      browser.version = () => '145.0.1.2';
+      browser.newPage = async values => { context = values; return page; };
+      const { goto, evaluate } = page, { close } = browser;
+      page.goto = url => { calls.push(url); return goto(url); };
+      page.evaluate = (...args) => { calls.push('lookup'); return evaluate(...args); };
+      browser.close = () => { calls.push('close'); return close(); };
+      page.context = () => ({ newCDPSession: async () => ({ async send(name, params) {
+        calls.push(name);
+        if (name === 'Captcha.setAutoSolve') {
+          solver = params;
+          if (scenario === 'solver') throw Error(secret);
+        }
+        if (name === 'Proxy.getGeolocation') return { result: { country: scenario === 'country' ? 'us' : 'ua',
+          ip_version: 4, asn: scenario === 'missing' ? {} : { asnum: 123 }, ip: secret, geo: secret } };
+        if (name === 'Browser.getBandwidth') {
+          if (scenario === 'meter') throw Error(secret);
+          return { bandwidth: { total: 120, overhead_bytes: 12, before_session: 34, extra: secret } };
+        }
+      } }) });
+      return browser;
+    };
+    const { launches, entry, sample } = await run({ connect, env: managed, fault: scenario, fallback: true });
+    assert.deepEqual(launches, []);
+    assert.equal(endpoint, 'wss://brd.superproxy.io:9222');
+    const basic = Buffer.from(managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-ua:' + managed.BRIGHT_DATA_BROWSER_PASSWORD).toString('base64');
+    assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 15000 });
+    assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
+    assert.deepEqual(solver, { autoSolve: false });
+    const expected = ['Captcha.setAutoSolve'];
+    if (scenario !== 'solver') expected.push('https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation');
+    if (!['solver', 'country', 'missing'].includes(scenario)) expected.push('lookup');
+    assert.deepEqual(calls, [...expected, 'Browser.getBandwidth', 'close']);
+    assert.equal(process.listenerCount('SIGTERM'), listeners);
+    assert.equal(entry.status, status, scenario);
+    assert.equal(sample, status === 'ok' ? ['normal', now - 300000, now].join(',') : null);
+    assert.deepEqual(entry.browserApi, { version: '~B~E~F.~A.~B.~C',
+      ...(['solver', 'missing'].includes(scenario) ? {} : { country: scenario === 'country' ? 'US' : 'UA', asn: '~B~C~D', ipVersion: '~E' }),
+      ...(scenario === 'meter' ? {} : { provisionalBytes: '~B~C~A', overheadBytes: '~B~C', warmupBytes: '~D~E' }) });
+  }
+});
+
+test('Browser API is opt-in, rejects mixed routes and never retries failed connections locally', async t => {
+  const run = lookupFixture(t);
+  assert.equal((await run({ env: managed })).launches.length, 1);
+  let attempts = 0;
+  const connect = () => { attempts++; throw Error(secret); };
+  for (const patch of [{ BRIGHT_DATA_FREE_CHECK: '' }, { BRIGHT_DATA_BROWSER_PASSWORD: '' },
+    { BRIGHT_DATA_BROWSER_USERNAME: managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-us' }]) {
+    await assert.rejects(run({ env: { ...managed, ...patch }, connect }), { message: 'Browser launch failed' });
+  }
+  assert.equal((await run({ env: { ...managed, DTEK_PROXY_SERVER: server }, connect })).entry.status, 'invalid_route');
+  assert.equal(attempts, 0);
+  await assert.rejects(run({ env: managed, connect }), { message: 'Browser launch failed' });
+  assert.equal(attempts, 1);
+  assert.deepEqual(logged('observe', { browserApi: { version: secret, country: secret, asn: secret,
+    provisionalBytes: -1, ip: secret, session: secret, overheadBytes: NaN, warmupBytes: Infinity } }).browserApi, {});
+});
 
 test('one sandboxed launch routes the page and both owned requests with no proxy environment', async t => {
   const run = lookupFixture(t);
@@ -545,6 +619,28 @@ test('only a uniquely attributable lookup transport failure is reported', async 
   }
 });
 
+test('Browser API termination closes once even when metering stalls', async () => {
+  const prior = process.listeners('SIGTERM');
+  const remote = browserApi(managed, {});
+  const calls = [];
+  const browser = { version: () => '145.0.1.2', close: async () => { calls.push('close'); } };
+  await remote.connect({ connectOverCDP: async () => browser });
+  const client = { async send(name) {
+    calls.push(name);
+    if (name === 'Browser.getBandwidth') return new Promise(() => {});
+  } };
+  await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
+  const terminate = process.listeners('SIGTERM').find(listener => !prior.includes(listener));
+  terminate();
+  assert.deepEqual(calls, ['Captcha.setAutoSolve', 'Browser.getBandwidth']);
+  const timeout = setTimeout(() => assert.fail('shutdown exceeded grace'), 4900);
+  try {
+    await remote.close();
+    assert.deepEqual(calls, ['Captcha.setAutoSolve', 'Browser.getBandwidth', 'close']);
+    assert.deepEqual(process.listeners('SIGTERM'), prior);
+  } finally { clearTimeout(timeout); }
+});
+
 test('local diagnostics isolate the transfer, hide browser output and enforce the route and deadline', () => {
   const cli = fileURLToPath(new URL('../scripts/diagnose-address.js', import.meta.url));
   const preload = `
@@ -554,10 +650,13 @@ test('local diagnostics isolate the transfer, hide browser output and enforce th
       console.log('PRIVATE address');
       console.error('PRIVATE Cookie token');
       if (process.env.GITHUB_OUTPUT !== devNull) process.exit(1);
-      writeSync(3, '{"event":"address","stage":"observe","status":"ok"}\\n');
+      const browserApi = process.argv[2] === 'bright-data' ? { provisionalBytes: '~B' } : undefined;
+      writeSync(3, JSON.stringify({ event: 'address', stage: 'observe', status: 'ok', browserApi }) + '\\n');
       if (!process.env.HANG) process.exit(0);
+      if (process.env.HANG === 'malformed') writeSync(3, 'PRIVATE\\n');
       process.on('SIGTERM', () => {});
       setInterval(() => {}, 1000);
+      await new Promise(() => {});
     } else if (process.env.HANG) {
       const timer = setTimeout;
       globalThis.setTimeout = (run, ms) => timer(run, ms === 50000 ? 750 : ms === 5000 ? 50 : ms);
@@ -566,6 +665,9 @@ test('local diagnostics isolate the transfer, hide browser output and enforce th
   for (const [route, env, status] of [
     ['direct', {}, 'ok'], ['proxy', { DTEK_PROXY_SERVER: server }, 'ok'],
     ['proxy', {}, 'invalid_route'], ['direct', { DTEK_PROXY_SERVER: server }, 'invalid_route'],
+    ['bright-data', { DTEK_PROXY_SERVER: server }, 'invalid_route'],
+    ['bright-data', { HANG: 'yes' }, 'observation_timeout'],
+    ['bright-data', { HANG: 'malformed' }, 'observation_timeout'],
     ['proxy', { DTEK_PROXY_SERVER: server, HANG: 'yes' }, 'observation_timeout'],
   ]) {
     const result = spawnSync(process.execPath, [cli, route], {
@@ -574,7 +676,9 @@ test('local diagnostics isolate the transfer, hide browser output and enforce th
     });
     assert.equal(result.status, status === 'ok' ? 0 : 1, result.stderr || result.stdout);
     assert.equal(result.stderr, '');
-    assert.deepEqual(JSON.parse(result.stdout), { event: 'address', stage: 'observe', status });
+    const metered = route === 'bright-data' && env.HANG === 'yes';
+    assert.deepEqual(JSON.parse(result.stdout), { event: 'address', stage: 'observe', status,
+      ...(metered ? { browserApi: { provisionalBytes: '~B' } } : {}) });
   }
 });
 

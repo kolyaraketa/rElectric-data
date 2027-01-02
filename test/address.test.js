@@ -414,6 +414,16 @@ test('only bounded read-only jobs install Playwright and launch sandboxed Chrome
   const [before, diagnostic] = setup.split('\n  diagnose:\n');
   assert.match(diagnostic, /github\.ref == 'refs\/heads\/experiment\/address-observer-proxy'/);
   assert.match(diagnostic, /github\.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap/);
+  assert.match(before, /bright_data_free_check:[\s\S]+type: boolean\s+default: false/);
+  assert.match(diagnostic, /!inputs.bright_data_free_check \|\| \(!inputs.accept_warp_terms && github.run_attempt == '1'\)/);
+  const [setupBrowser, rest] = diagnostic.split('      - name: Diagnose one Ukrainian Browser API session');
+  const [browser, warp] = rest.split('      - name: Set up consumer WARP');
+  assert.match(browser, /if: inputs.bright_data_free_check/);
+  assert.match(browser, /secrets.BRIGHT_DATA_BROWSER_USERNAME[\s\S]+secrets.BRIGHT_DATA_BROWSER_PASSWORD/);
+  assert.match(browser, /unset DTEK_PROXY_SERVER DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD/);
+  assert.match(browser, /node scripts\/diagnose-address.js bright-data/);
+  assert.doesNotMatch(before + setupBrowser + warp + jobs, /BRIGHT_DATA_/);
+  assert.equal(warp.match(/!inputs\.bright_data_free_check/g).length, 3);
   assert.match(diagnostic, /persist-credentials: false/);
   assert.match(diagnostic, /timeout --kill-after=5s 165s bash scripts\/warp-client.sh setup/);
   assert.match(diagnostic, /WARP_TERMS_ACCEPTED: \$\{\{ inputs.accept_warp_terms \}\}/);

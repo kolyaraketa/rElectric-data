@@ -16,6 +16,10 @@ on:
         description: Accept Cloudflare's application terms for one temporary Free registration in the diagnostic job
         type: boolean
         default: false
+      bright_data_free_check:
+        description: Run one Browser API observation after verifying free budget, hard traffic bound and zone solver off
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +57,8 @@ jobs:
     if: >-
       github.repository == 'kolyaraketa/rElectric-data' &&
       github.ref == 'refs/heads/experiment/address-observer-proxy' &&
-      github.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap
+      github.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap &&
+      (!inputs.bright_data_free_check || (!inputs.accept_warp_terms && github.run_attempt == '1'))
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -73,12 +78,28 @@ jobs:
           node --version
           google-chrome --version
         timeout-minutes: 2
+      - name: Diagnose one Ukrainian Browser API session without publication
+        if: inputs.bright_data_free_check
+        timeout-minutes: 2
+        env:
+          BRIGHT_DATA_FREE_CHECK: ${{ inputs.bright_data_free_check }}
+          BRIGHT_DATA_BROWSER_USERNAME: ${{ secrets.BRIGHT_DATA_BROWSER_USERNAME }}
+          BRIGHT_DATA_BROWSER_PASSWORD: ${{ secrets.BRIGHT_DATA_BROWSER_PASSWORD }}
+          DTEK_CITY: ${{ secrets.DTEK_CITY }}
+          DTEK_STREET: ${{ secrets.DTEK_STREET }}
+          DTEK_BUILDING: ${{ secrets.DTEK_BUILDING }}
+        run: |
+          unset DTEK_PROXY_SERVER DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+          node scripts/diagnose-address.js bright-data
       - name: Set up consumer WARP in local proxy mode
+        if: ${{ !inputs.bright_data_free_check }}
         timeout-minutes: 3
         env:
           WARP_TERMS_ACCEPTED: ${{ inputs.accept_warp_terms }}
         run: timeout --kill-after=5s 165s bash scripts/warp-client.sh setup
       - name: Compare direct and WARP routes without publication
+        if: ${{ !inputs.bright_data_free_check }}
         timeout-minutes: 15
         env:
           DTEK_CITY: ${{ secrets.DTEK_CITY }}
@@ -90,7 +111,7 @@ jobs:
           export DTEK_PROXY_SERVER=socks5://127.0.0.1:40000
           node scripts/compare-address.js 3>&1 >/dev/null 2>&1
       - name: Remove the temporary WARP registration and stop the client
-        if: always()
+        if: always() && !inputs.bright_data_free_check
         timeout-minutes: 1
         env:
           WARP_TERMS_ACCEPTED: ${{ inputs.accept_warp_terms }}

@@ -2,7 +2,7 @@ import { writeSync } from 'node:fs';
 
 const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'unauthorized', 'forbidden', 'rate_limited',
   'invalid_route', 'invalid_proxy', 'invalid_proxy_credentials', 'unsupported_proxy_protocol', 'unsupported_proxy_auth',
-  'proxy_failure', 'observation_timeout',
+  'proxy_failure', 'observation_timeout', 'invalid_browser_api', 'browser_setup_failed', 'location_unverified',
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
@@ -31,6 +31,16 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
       for (const key of ['startup', 'navigation', 'lookup', 'total']) {
         const value = diagnostic[key + 'Ms'];
         if (Number.isSafeInteger(value) && value >= 0 && value <= 120_000) entry[key] = duration(value, key === 'total');
+      }
+      if (diagnostic.browserApi) {
+        const data = diagnostic.browserApi;
+        const fields = entry.browserApi = {};
+        const encode = value => String(value).replace(/\d/g, digit => '~' + 'ABCDEFGHIJ'[digit]);
+        if (typeof data.version === 'string' && /^\d{1,4}(\.\d{1,6}){3}$/.test(data.version)) fields.version = encode(data.version);
+        if (typeof data.country === 'string' && /^[A-Z]{2}$/.test(data.country)) fields.country = data.country;
+        for (const key of ['asn', 'ipVersion', 'provisionalBytes', 'warmupBytes', 'overheadBytes']) {
+          if (Number.isSafeInteger(data[key]) && data[key] >= 0) fields[key] = encode(data[key]);
+        }
       }
     }
     const age = diagnostic.ageMs;

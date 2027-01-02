@@ -162,15 +162,15 @@ export function browserOptions(env) {
   };
 }
 
-export async function observe(inputs, { chromium, errors }, diagnostic, env = {}) {
+export async function observe(inputs, { chromium, errors }, diagnostic, env = {}, remote) {
   const options = browserOptions(env);
-  if (options.error) {
-    diagnostic.status = options.error;
+  if (options.error || remote && options.proxy) {
+    diagnostic.status = options.error ?? 'invalid_route';
     return null;
   }
   const lookup = buildingLookup(inputs);
   diagnostic.status = 'launch_failed';
-  const browser = await timed(diagnostic, 'startupMs', () => chromium.launch(options))
+  const browser = await timed(diagnostic, 'startupMs', () => remote ? remote.connect(chromium) : chromium.launch(options))
     .catch(() => { throw new Error('Browser launch failed'); });
   const endpoint = new URL('/ua/ajax', url).href;
   const building = { stage: 'request', id: lookup.requestId };
@@ -191,8 +191,10 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
   }
 
   try {
-    diagnostic.status = 'unknown';
+    diagnostic.status = remote ? 'browser_setup_failed' : 'unknown';
     const page = await browser.newPage({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
+    await remote?.configure(page);
+    diagnostic.status = 'unknown';
     function stopProxy() {
       stopped = 'proxy_failure';
       page.close().catch(() => {});
@@ -228,6 +230,9 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
           }
         }
       } catch { /* Missing frame or request evidence must not prevent the stop. */ }
+      // Queue both reads before the denial destroys the page's CDP session.
+      remote?.locate();
+      remote?.measure();
       page.close().catch(() => {});
     });
     page.on('requestfailed', request => {
@@ -238,9 +243,14 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
       } catch { /* Playwright can report failures without an available frame. */ }
     });
     const main = await timed(diagnostic, 'navigationMs', () => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 }));
+    const ukrainian = !remote || await remote.locate();
     if (stopped || main?.status() !== 200) {
       if (!stopped && denials.includes(main?.status())) diagnostic.deniedRequest = 'document';
       diagnostic.status = stopped ?? httpFailure(main?.status(), options.proxy);
+      return null;
+    }
+    if (!ukrainian) {
+      diagnostic.status = 'location_unverified';
       return null;
     }
     diagnostic.failureStage = 'readiness';
@@ -280,7 +290,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
     }
     return null;
   } finally {
-    try { await browser.close(); }
+    try { await (remote ? remote.close() : browser.close()); }
     catch { throw new Error('Browser shutdown failed'); }
     if (stopped) diagnostic.status = stopped;
   }
@@ -296,17 +306,19 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
 }
 
 if (import.meta.main) {
+  const brightData = process.argv[2] === 'bright-data';
   const inputs = ['DTEK_CITY', 'DTEK_STREET', 'DTEK_BUILDING'].map(key => process.env[key]);
-  if (inputs.some(Boolean)) {
+  if (brightData || inputs.some(Boolean)) {
     const diagnostic = { status: 'internal_error' };
     const start = performance.now();
     try {
       if (inputs.some(value => !value?.trim() || value.length > 120 || /[\r\n]/.test(value))) throw new Error();
-      const sample = jobObservation(await observe(inputs, await import('playwright-core'), diagnostic, process.env));
+      const remote = brightData ? (await import('./bright-data.js')).browserApi(process.env, diagnostic) : undefined;
+      const sample = jobObservation(await observe(inputs, await import('playwright-core'), diagnostic, process.env, remote));
       if (!sample) process.exitCode = 1;
-      else appendFileSync(process.env.GITHUB_OUTPUT, 'observation=' + sample + '\n');
+      else if (!brightData) appendFileSync(process.env.GITHUB_OUTPUT, 'observation=' + sample + '\n');
     } catch {
-      if (diagnostic.status !== 'launch_failed') diagnostic.status = 'internal_error';
+      if (!['launch_failed', 'invalid_browser_api'].includes(diagnostic.status)) diagnostic.status = 'internal_error';
       process.exitCode = 1;
     } finally {
       diagnostic.totalMs = Math.round(performance.now() - start);
