@@ -21,7 +21,7 @@ jobs:
     concurrency:
       group: prepare-preview-${{ github.ref }}
       cancel-in-progress: false
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish && github.ref != 'refs/heads/experiment/address-observer-proxy')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -44,6 +44,41 @@ jobs:
             if [ "$attempt" = 1 ]; then sleep 10; fi
           done
           exit 1
+
+  diagnose:
+    if: >-
+      github.repository == 'kolyaraketa/rElectric-data' &&
+      github.ref == 'refs/heads/experiment/address-observer-proxy' &&
+      github.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - run: test "$GITHUB_REF" = refs/heads/experiment/address-observer-proxy
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm ci --ignore-scripts --include=dev
+          node --version
+          google-chrome --version
+        timeout-minutes: 2
+      - name: Compare browser routes without publication
+        timeout-minutes: 15
+        env:
+          DTEK_CITY: ${{ secrets.DTEK_CITY }}
+          DTEK_STREET: ${{ secrets.DTEK_STREET }}
+          DTEK_BUILDING: ${{ secrets.DTEK_BUILDING }}
+        run: |
+          unset DTEK_PROXY_SERVER DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+          node scripts/compare-address.js 3>&1 >/dev/null 2>&1
 
   observe:
     if: >-

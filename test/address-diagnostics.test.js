@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { reportAddress } from '../src/address-diagnostics.js';
 import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { observe } from '../scripts/observe-address.js';
@@ -142,7 +143,7 @@ function lookupFixture(t) {
   Object.assign(globalThis, globals);
   t.after(() => { for (const key in globals) delete globalThis[key]; });
 
-  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1 } = {}) => {
+  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1, env } = {}) => {
     const handlers = {}, main = {}, diagnostic = {};
     const page = {
       mainFrame: () => main, on(name, fn) { handlers[name] = fn; },
@@ -203,24 +204,71 @@ function lookupFixture(t) {
     };
     const browser = { newPage: async () => page, async close() {
       await Promise.resolve();
+      if (fault === 'proxy') handlers.requestfailed({ failure: () => ({ errorText: 'net::ERR_SOCKS_CONNECTION_FAILED' }) });
       if (lateDenial) handlers.response({ status: () => lateDenial, url: page.url,
         request: () => ({ isNavigationRequest: () => false, resourceType: () => 'image' }) });
       if (fault === 'during shutdown') backgroundSuccess();
       if (target) handlers.request({ ...target });
     } };
-    const sample = await observe(['fixture', 'test street', 'target'], { chromium: { launch: async () => browser } }, diagnostic);
-    return { sample, entry: logged('observe', diagnostic), closed: page.closed };
+    const launches = [];
+    const chromium = { async launch(options) { launches.push(options); return browser; } };
+    const sample = await observe(['fixture', 'test street', 'target'], { chromium }, diagnostic, env);
+    return { sample, entry: logged('observe', diagnostic), closed: page.closed, launches };
   };
 }
 
-test('denials arriving during asynchronous shutdown invalidate a pending recovery', async t => {
+const server = 'http://private.invalid:8080';
+const credentials = { DTEK_PROXY_USERNAME: 'PRIVATE_USER', DTEK_PROXY_PASSWORD: 'PRIVATE_PASSWORD' };
+
+test('one sandboxed launch routes the page and both owned requests with no proxy environment', async t => {
+  const run = lookupFixture(t);
+  for (const [env, options] of [
+    [{ HTTP_PROXY: server, HTTPS_PROXY: server }, {}],
+    [{ DTEK_PROXY_SERVER: '', DTEK_PROXY_USERNAME: '', DTEK_PROXY_PASSWORD: '' }, {}],
+    [{ DTEK_PROXY_SERVER: server }, { proxy: { server } }],
+    [{ DTEK_PROXY_SERVER: server, ...credentials }, { proxy: { server, username: 'PRIVATE_USER', password: 'PRIVATE_PASSWORD' } }],
+    [{ DTEK_PROXY_SERVER: 'socks5://[::1]:1080' }, { proxy: { server: 'socks5://[::1]:1080' } }],
+  ]) {
+    const { sample, entry, launches } = await run({ fallback: true, env });
+    assert.equal(sample, ['normal', now - 300000, now].join(','));
+    assert.equal(entry.status, 'ok');
+    assert.deepEqual(launches, [{
+      channel: 'chrome', chromiumSandbox: true, headless: true, timeout: 15000,
+      env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: 'C.UTF-8' }, ...options,
+    }]);
+  }
+});
+
+test('invalid proxy settings never reach Chrome or diagnostics', async t => {
+  const run = lookupFixture(t);
+  for (const [env, status] of [
+    ...[' ', 'http://', 'http://host', 'http://host:0', 'http://host:65536', 'http://PRIVATE@host:80',
+      server + '/PRIVATE', server + '?token=PRIVATE', server + '#PRIVATE', server + ',direct://',
+      'socks5://host;direct:1080', 'socks5://999.888.1.2:1080', 'socks5://a..b:1080',
+      'http://127.1:80', server + '\n'].map(value => [{ DTEK_PROXY_SERVER: value }, 'invalid_proxy']),
+    [{ DTEK_PROXY_SERVER: 'socks4://host:1080' }, 'unsupported_proxy_protocol'],
+    [{ DTEK_PROXY_SERVER: 'socks5://host:1080', ...credentials }, 'unsupported_proxy_auth'],
+    [credentials, 'invalid_proxy_credentials'],
+    [{ DTEK_PROXY_SERVER: server, DTEK_PROXY_USERNAME: 'PRIVATE' }, 'invalid_proxy_credentials'],
+    [{ DTEK_PROXY_SERVER: server, DTEK_PROXY_PASSWORD: 'PRIVATE' }, 'invalid_proxy_credentials'],
+    [{ DTEK_PROXY_SERVER: server, ...credentials, DTEK_PROXY_PASSWORD: secret }, 'invalid_proxy_credentials'],
+  ]) {
+    const { sample, entry, launches } = await run({ env });
+    assert.deepEqual(launches, []);
+    assert.equal(sample, null);
+    assert.deepEqual(entry, { event: 'address', stage: 'observe', status });
+  }
+});
+
+test('denials and proxy failures arriving during shutdown invalidate a pending recovery', async t => {
   const run = lookupFixture(t);
   const prior = { kind: 'local', generation: 1, at: now - 360000, updated: now - 360000, supported: true };
-  for (const [lateDenial, status] of [[401, 'unauthorized'], [403, 'forbidden'], [429, 'rate_limited']]) {
-    const { sample, entry, closed } = await run({ lateDenial });
+  for (const [lateDenial, status] of [[401, 'unauthorized'], [403, 'forbidden'], [429, 'rate_limited'], [null, 'proxy_failure']]) {
+    const { sample, entry, closed } = await run(lateDenial ? { lateDenial }
+      : { fault: 'proxy', env: { DTEK_PROXY_SERVER: 'socks5://proxy.invalid:1080' } });
     assert.equal(sample, null);
     assert.equal(entry.status, status);
-    assert.equal(entry.deniedRequest, 'resource');
+    assert.equal(entry.deniedRequest, lateDenial ? 'resource' : undefined);
     assert.equal(entry.providerAge, undefined);
     assert.equal(closed, true);
     const state = { generation: 1, publishedAt: new Date(prior.at).toISOString(), emergency: { address: prior } };
@@ -303,8 +351,13 @@ test('directory and building callbacks share a strict twelve-second deadline', a
 test('mocked observation stages report only supported diagnoses and timing buckets', async t => {
   t.mock.method(Date, 'now', () => now);
   class TimeoutError extends Error {}
-  for (const [scenario, status] of [
+  const proxy = { DTEK_PROXY_SERVER: server, ...credentials };
+  for (const [scenario, status, env] of [
     ['success', 'ok'], ['launch', 'launch_failed'], ['timeout', 'navigation_timeout'],
+    ['launch', 'launch_failed', proxy], ['shutdown', 'unknown', proxy], ['timeout', 'navigation_timeout', proxy],
+    ['tunnel', 'proxy_failure', proxy], [407, 'proxy_failure', proxy], [403, 'forbidden', proxy],
+    [{ ...body, selected: { ...empty, sub_type_reason: ['GPV1.2'] } }, 'unsupported', proxy],
+    [{ ...body, updateTimestamp: '18:55 25.12.2026' }, 'stale', proxy],
     ['network', 'network_failure'], ['exception', 'unknown'], ['lookup', 'unknown'],
     ['cancel', 'unknown'], ['frame', 'unknown'], ['unavailableFrame', 'unknown'], ['generic', 'unknown'],
     ['missingFailure', 'unknown'], ['otherUrl', 'unknown'], ['unrelated', 'unknown'],
@@ -316,10 +369,10 @@ test('mocked observation stages report only supported diagnoses and timing bucke
     [{ ...body, selected: null }, 'invalid_response'], [{ ...body, updateTimestamp: '18:55 25.12.2026' }, 'stale'],
   ]) {
     const handlers = {}, main = {};
-    let url, closed = false;
-    const navigationFailures = ['network', 'cancel', 'frame', 'unavailableFrame', 'generic', 'missingFailure', 'otherUrl', 'unrelated'];
+    let url, closed = false, launches = 0;
+    const navigationFailures = ['tunnel', 'network', 'cancel', 'frame', 'unavailableFrame', 'generic', 'missingFailure', 'otherUrl', 'unrelated'];
     function failNavigation() {
-      const code = scenario === 'cancel' ? 'net::ERR_ABORTED'
+      const code = scenario === 'tunnel' ? 'net::ERR_TUNNEL_CONNECTION_FAILED' : scenario === 'cancel' ? 'net::ERR_ABORTED'
         : scenario === 'generic' ? 'net::ERR_FAILED' : 'net::ERR_CONNECTION_RESET';
       handlers.requestfailed({
         isNavigationRequest: () => scenario !== 'unrelated',
@@ -355,14 +408,19 @@ test('mocked observation stages report only supported diagnoses and timing bucke
       },
     };
     const chromium = { async launch() {
+      launches++;
       if (scenario === 'launch') throw Error(secret);
-      return { newPage: async () => page, close: async () => { closed = true; } };
+      return { newPage: async () => page, close: async () => {
+        closed = true;
+        if (scenario === 'shutdown') throw Error(secret);
+      } };
     } };
     const diagnostic = {};
-    const run = observe([secret, secret, secret], { chromium, errors: { TimeoutError } }, diagnostic);
-    if (scenario === 'launch') await assert.rejects(run);
+    const run = observe([secret, secret, secret], { chromium, errors: { TimeoutError } }, diagnostic, env);
+    if (scenario === 'launch' || scenario === 'shutdown') await assert.rejects(run, { message: 'Browser ' + scenario + ' failed' });
     else assert.equal(await run, scenario === 'success' ? ['normal', now - 300000, now].join(',') : null);
     assert.equal(closed, scenario !== 'launch');
+    assert.equal(launches, 1);
     const entry = logged('observe', diagnostic);
     assert.equal(entry.status, status);
     if (scenario === 'success') assert.equal(entry.failureStage, undefined);
@@ -484,6 +542,39 @@ test('only a uniquely attributable lookup transport failure is reported', async 
     assert.equal(await observe(['fixture', 'test & street', 'PRIVATE'], { chromium }, diagnostic), null);
     assert.equal(calls, 1, name);
     assert.equal(logged('observe', diagnostic).status, expected, name);
+  }
+});
+
+test('local diagnostics isolate the transfer, hide browser output and enforce the route and deadline', () => {
+  const cli = fileURLToPath(new URL('../scripts/diagnose-address.js', import.meta.url));
+  const preload = `
+    import { devNull } from 'node:os';
+    import { writeSync } from 'node:fs';
+    if (process.argv[1].endsWith('/observe-address.js')) {
+      console.log('PRIVATE address');
+      console.error('PRIVATE Cookie token');
+      if (process.env.GITHUB_OUTPUT !== devNull) process.exit(1);
+      writeSync(3, '{"event":"address","stage":"observe","status":"ok"}\\n');
+      if (!process.env.HANG) process.exit(0);
+      process.on('SIGTERM', () => {});
+      setInterval(() => {}, 1000);
+    } else if (process.env.HANG) {
+      const timer = setTimeout;
+      globalThis.setTimeout = (run, ms) => timer(run, ms === 50000 ? 750 : ms === 5000 ? 50 : ms);
+    }
+  `;
+  for (const [route, env, status] of [
+    ['direct', {}, 'ok'], ['proxy', { DTEK_PROXY_SERVER: server }, 'ok'],
+    ['proxy', {}, 'invalid_route'], ['direct', { DTEK_PROXY_SERVER: server }, 'invalid_route'],
+    ['proxy', { DTEK_PROXY_SERVER: server, HANG: 'yes' }, 'observation_timeout'],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, route], {
+      env: { ...env, GITHUB_OUTPUT: 'PRIVATE', NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent(preload) },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, status === 'ok' ? 0 : 1, result.stderr || result.stdout);
+    assert.equal(result.stderr, '');
+    assert.deepEqual(JSON.parse(result.stdout), { event: 'address', stage: 'observe', status });
   }
 });
 

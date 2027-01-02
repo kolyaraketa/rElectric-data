@@ -1,6 +1,8 @@
 import { writeSync } from 'node:fs';
 
 const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_timeout', 'unauthorized', 'forbidden', 'rate_limited',
+  'invalid_route', 'invalid_proxy', 'invalid_proxy_credentials', 'unsupported_proxy_protocol', 'unsupported_proxy_auth',
+  'proxy_failure', 'observation_timeout',
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);

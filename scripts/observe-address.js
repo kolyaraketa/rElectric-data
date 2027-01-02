@@ -8,6 +8,31 @@ const denials = [401, 403, 429];
 const networkErrors = new Set(['net::ERR_NAME_NOT_RESOLVED', 'net::ERR_CONNECTION_RESET', 'net::ERR_CONNECTION_CLOSED',
   'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_TIMED_OUT', 'net::ERR_TIMED_OUT', 'net::ERR_INTERNET_DISCONNECTED',
   'net::ERR_ADDRESS_UNREACHABLE', 'net::ERR_NETWORK_CHANGED']);
+const proxyErrors = new Set(['net::ERR_PROXY_CONNECTION_FAILED', 'net::ERR_TUNNEL_CONNECTION_FAILED',
+  'net::ERR_SOCKS_CONNECTION_FAILED', 'net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE', 'net::ERR_NO_SUPPORTED_PROXIES',
+  'net::ERR_PROXY_AUTH_REQUESTED', 'net::ERR_PROXY_AUTH_UNSUPPORTED', 'net::ERR_PROXY_AUTH_REQUESTED_WITH_NO_CONNECTION']);
+
+function proxyOptions({ DTEK_PROXY_SERVER: server, DTEK_PROXY_USERNAME: username, DTEK_PROXY_PASSWORD: password }) {
+  if (!server && !username && !password) return {};
+  if (!server) return { error: 'invalid_proxy_credentials' };
+  const url = URL.parse(server);
+  if (!url?.hostname) return { error: 'invalid_proxy' };
+  if (!['http:', 'socks5:'].includes(url.protocol)) return { error: 'unsupported_proxy_protocol' };
+  // One endpoint only. Chrome also accepts proxy lists with an explicit direct fallback.
+  const host = /^(?:http|socks5):\/\/([a-z\d.-]+|\[[a-f\d:.]+\]):[1-9]\d{0,4}\/?$/i.exec(server)?.[1];
+  if (!host) return { error: 'invalid_proxy' };
+  // SOCKS URLs use opaque hosts in Node. Check DNS labels and reject ambiguous numeric addresses.
+  if (!host.startsWith('[') && (host.length > 253 || URL.parse('http://' + host)?.hostname !== host.toLowerCase()
+    || host.split('.').some(label => !label || label.length > 63 || label.startsWith('-') || label.endsWith('-')))) {
+    return { error: 'invalid_proxy' };
+  }
+  if (!username && !password) return { proxy: { server } };
+  if (url.protocol === 'socks5:') return { error: 'unsupported_proxy_auth' };
+  if ([username, password].some(value => !value?.trim() || /[\x00-\x1f\x7f]/.test(value))) {
+    return { error: 'invalid_proxy_credentials' };
+  }
+  return { proxy: { server, username, password } };
+}
 
 export function buildingLookup([city, street, house]) {
   const form = new URLSearchParams({ method: 'getHomeNum' });
@@ -112,10 +137,11 @@ export async function selectBuilding({ city, street, house, data, directoryData,
   return { result, showCurOutageParam, showUserGroup, updateTimestamp, selected: body.data[house], usedDirectory: needsDirectory };
 }
 
-function httpFailure(status) {
+function httpFailure(status, proxy) {
   if (!Number.isInteger(status) || status < 100 || status > 599) return 'unknown';
   if (status === 401) return 'unauthorized';
   if (status === 403) return 'forbidden';
+  if (status === 407 && proxy) return 'proxy_failure';
   if (status === 429) return 'rate_limited';
   return status >= 500 ? 'server_error' : 'other_http_error';
 }
@@ -126,13 +152,26 @@ async function timed(diagnostic, key, run) {
   finally { diagnostic[key] = Math.round(performance.now() - start); }
 }
 
-export async function observe(inputs, { chromium, errors }, diagnostic) {
-  const lookup = buildingLookup(inputs);
-  diagnostic.status = 'launch_failed';
-  const browser = await timed(diagnostic, 'startupMs', () => chromium.launch({
+export function browserOptions(env) {
+  const options = proxyOptions(env);
+  if (options.error) return options;
+  return {
     channel: 'chrome', chromiumSandbox: true, headless: true, timeout: 15_000,
     env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: 'C.UTF-8' },
-  }));
+    ...options,
+  };
+}
+
+export async function observe(inputs, { chromium, errors }, diagnostic, env = {}) {
+  const options = browserOptions(env);
+  if (options.error) {
+    diagnostic.status = options.error;
+    return null;
+  }
+  const lookup = buildingLookup(inputs);
+  diagnostic.status = 'launch_failed';
+  const browser = await timed(diagnostic, 'startupMs', () => chromium.launch(options))
+    .catch(() => { throw new Error('Browser launch failed'); });
   const endpoint = new URL('/ua/ajax', url).href;
   const building = { stage: 'request', id: lookup.requestId };
   const directory = { stage: 'directory', id: lookup.directoryId };
@@ -154,6 +193,11 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
   try {
     diagnostic.status = 'unknown';
     const page = await browser.newPage({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
+    function stopProxy() {
+      stopped = 'proxy_failure';
+      page.close().catch(() => {});
+    }
+
     function lookupForm(request) {
       if (request.resourceType() !== 'xhr' || request.method() !== 'POST'
         || request.url() !== endpoint || request.frame() !== page.mainFrame()) return;
@@ -166,6 +210,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
     diagnostic.failureStage = 'navigation';
     page.on('response', response => {
       const status = response.status();
+      if (!stopped && options.proxy && status === 407) return stopProxy();
       if (stopped || !denials.includes(status) || !/(^|\.)dtek-krem\.com\.ua$/.test(new URL(response.url()).hostname)) return;
       stopped = httpFailure(status);
       diagnostic.deniedRequest = 'unknown';
@@ -187,6 +232,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
     });
     page.on('requestfailed', request => {
       try {
+        if (!stopped && options.proxy && proxyErrors.has(request.failure()?.errorText)) return stopProxy();
         if (request.isNavigationRequest() && request.url() === url && request.frame() === page.mainFrame()
           && networkErrors.has(request.failure()?.errorText)) navigationFailed = true;
       } catch { /* Playwright can report failures without an available frame. */ }
@@ -194,7 +240,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
     const main = await timed(diagnostic, 'navigationMs', () => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 }));
     if (stopped || main?.status() !== 200) {
       if (!stopped && denials.includes(main?.status())) diagnostic.deniedRequest = 'document';
-      diagnostic.status = stopped ?? httpFailure(main?.status());
+      diagnostic.status = stopped ?? httpFailure(main?.status(), options.proxy);
       return null;
     }
     diagnostic.failureStage = 'readiness';
@@ -219,7 +265,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
       const form = body.failureStage === 'directory' ? directory : building;
       if (denials.includes(body.httpStatus)) diagnostic.deniedRequest = unique(form) ? 'lookup' : 'unknown';
       const failed = body.httpStatus === 0 && unique(form) && networkErrors.has(form.request.failure()?.errorText);
-      diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus));
+      diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus, options.proxy));
       return null;
     }
     if (page.url() !== url) {
@@ -234,7 +280,8 @@ export async function observe(inputs, { chromium, errors }, diagnostic) {
     }
     return null;
   } finally {
-    await browser.close();
+    try { await browser.close(); }
+    catch { throw new Error('Browser shutdown failed'); }
     if (stopped) diagnostic.status = stopped;
   }
 
@@ -255,7 +302,7 @@ if (import.meta.main) {
     const start = performance.now();
     try {
       if (inputs.some(value => !value?.trim() || value.length > 120 || /[\r\n]/.test(value))) throw new Error();
-      const sample = jobObservation(await observe(inputs, await import('playwright-core'), diagnostic));
+      const sample = jobObservation(await observe(inputs, await import('playwright-core'), diagnostic, process.env));
       if (!sample) process.exitCode = 1;
       else appendFileSync(process.env.GITHUB_OUTPUT, 'observation=' + sample + '\n');
     } catch {

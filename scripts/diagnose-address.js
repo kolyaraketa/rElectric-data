@@ -1,0 +1,37 @@
+import { spawn } from 'node:child_process';
+import { devNull } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { reportAddress } from '../src/address-diagnostics.js';
+
+function fail(status) {
+  process.exitCode = 1;
+  reportAddress('observe', { status }, (_, line) => process.stdout.write(line));
+}
+
+const { DTEK_PROXY_SERVER, DTEK_PROXY_USERNAME, DTEK_PROXY_PASSWORD } = process.env;
+const route = DTEK_PROXY_SERVER || DTEK_PROXY_USERNAME || DTEK_PROXY_PASSWORD ? 'proxy' : 'direct';
+if (process.argv.length !== 3 || process.argv[2] !== route) {
+  fail('invalid_route');
+} else {
+  // Match the read-only job. Discard the transfer even when Actions supplies GITHUB_OUTPUT.
+  const observer = fileURLToPath(new URL('./observe-address.js', import.meta.url));
+  const child = spawn(process.execPath, [observer], {
+    env: { ...process.env, GITHUB_OUTPUT: devNull }, stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+  });
+  let grace, line = '';
+  child.stdio[3].setEncoding('utf8').on('data', chunk => { line += chunk; });
+  const deadline = setTimeout(() => {
+    child.kill('SIGTERM');
+    grace = setTimeout(() => child.kill('SIGKILL'), 5000);
+  }, 50_000);
+  child.on('error', () => fail('internal_error'));
+  child.on('close', code => {
+    clearTimeout(deadline);
+    clearTimeout(grace);
+    if (process.exitCode) return;
+    if (grace) return fail('observation_timeout');
+    if (!line) return fail('internal_error');
+    process.stdout.write(line);
+    process.exitCode = code === 0 ? 0 : 1;
+  });
+}

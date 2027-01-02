@@ -90,6 +90,23 @@ Configure `DTEK_CITY`, `DTEK_STREET` and `DTEK_BUILDING` as private Actions secr
 
 Only the lookup step receives the three values. Checkout credentials are not persisted. The job installs the pinned Playwright development dependency and requires sandboxed runner Chrome. The lookup stops on protection challenges and has a 50-second limit plus a five-second termination grace period.
 
+For a nonpublishing diagnostic, use Node 24, sandboxed Chrome and `npm ci --ignore-scripts --include=dev`. Supply the same three private address values to each command. Run each route separately, including when the first exits nonzero.
+
+```sh
+umask 077
+mkdir -p out
+# Leave all DTEK_PROXY_* variables unset for this process.
+node scripts/diagnose-address.js direct > out/address-direct.json
+# Set only DTEK_PROXY_SERVER for this process.
+node scripts/diagnose-address.js proxy > out/address-proxy.json
+```
+
+Use one authorized `http://host:port` (CONNECT) or `socks5://host:port` endpoint without embedded credentials, paths, queries or fragments. Authenticated proxy credential isolation remains unresolved. The locked Playwright client can answer origin authentication challenges with proxy credentials. Keep `DTEK_PROXY_USERNAME` and `DTEK_PROXY_PASSWORD` unset throughout this experiment and exclude proxies requiring authentication. Leave origin TLS verification enabled.
+
+The branch-only `diagnose` job runs on a manual dispatch of `experiment/address-observer-proxy` with both publication inputs false. It checks at most nine candidates with two neutral HTTPS services using the observer's Chrome settings. Each complete observation runs through the diagnostic command in a fresh browser. Exit measurements apply to the neutral service. They cannot prove which IP DTEK saw. A DTEK rate limit stops further building requests.
+
+Each command starts the real observer in a fresh process with the same deadline, discards its job output and writes only the sanitized diagnostic to stdout. Only `ok` exits successfully. For a separately authorized Actions diagnostic, reuse the read-only Ubuntu 24.04 job setup with checkout credentials disabled. Bind secrets only in the corresponding diagnostic step and redirect to a private file under `$RUNNER_TEMP`. Skip publication and artifact uploads. The scheduled workflow passes no proxy settings.
+
 Use the inline street directory when present. If it is absent, the exact DTEK page must still provide jQuery, its same-origin AJAX endpoint and a nonempty CSRF token. Request `getStreets` once in that session. Require an exact city and street before `getHomeNum`, then select only the exact building. Both requests must finish before the same twelve-second deadline and each has a one MiB progress limit. Recheck the page identity and protection indicators after the building response. A malformed directory, protection page or access denial stops the lookup, including denials received during browser shutdown.
 
 Only the category, provider minute and observation time cross the job boundary. The job spells the two public clocks with letters to avoid accidental matches with Actions secret masks. Check for a withheld observation output even if the lookup step succeeded. The publisher validates the tuple and treats failures, timeouts and missing output as unavailable evidence. Its retries reuse that observation. No address, raw response or screenshot is published. Explicit workflow cancellation still stops publication.

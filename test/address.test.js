@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { buildingLookup, selectBuilding } from '../scripts/observe-address.js';
+import { compare, egress } from '../scripts/compare-address.js';
 import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { hash } from '../src/schedule.js';
@@ -369,10 +370,40 @@ test('shares the publication generation and preserves a concurrent schedule and 
   assert.deepEqual(next.state.events, state.events);
 });
 
-test('only the bounded read-only job installs Playwright and launches sandboxed Chrome', () => {
+test('neutral checks retain only verified exit fields and comparisons stop on rate limits', async () => {
+  const ip = '192.0.2.1';
+  const expected = { ip, country: 'UA', asn: 64500 };
+  assert.deepEqual(egress({ ip, country_code: 'UA', connection: { asn: 64500 }, city: 'private' }), expected);
+  assert.deepEqual(egress({ ip, country: 'UA', org: 'AS64500 private' }), expected);
+  for (const bad of [{ ip: 'private' }, { country: 'UA\nprivate' }, { asn: -1 }, { asn: null }]) {
+    assert.equal(egress({ ip, country: 'UA', connection: { asn: 64500, ...bad }, ...bad }), null);
+  }
+  const check = async (id, env) => {
+    assert.deepEqual(Object.keys(env), id ? ['DTEK_PROXY_SERVER'] : []);
+    if (id === 1) return;
+    return { ip: '192.0.2.' + id, country: id ? 'UA' : 'US', asn: id === 4 ? 64501 : 64500 };
+  };
+  for (const [stop, order] of [[false, [0, 2, 0, 4, 0]], [true, [0, 2]]]) {
+    const seen = [];
+    await compare(check, (id, env) => {
+      assert.deepEqual(Object.keys(env), id ? ['DTEK_PROXY_SERVER'] : []);
+      seen.push(id);
+      return stop && id ? 'rate_limited' : 'forbidden';
+    });
+    assert.deepEqual(seen, order);
+  }
+});
+
+test('only bounded read-only jobs install Playwright and launch sandboxed Chrome', () => {
   const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
   const yaml = read('../.github/workflows/prepare.yml');
-  const [before, jobs] = yaml.split('\n  observe:\n');
+  const [setup, jobs] = yaml.split('\n  observe:\n');
+  const [before, diagnostic] = setup.split('\n  diagnose:\n');
+  assert.match(diagnostic, /github\.ref == 'refs\/heads\/experiment\/address-observer-proxy'/);
+  assert.match(diagnostic, /github\.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap/);
+  assert.match(diagnostic, /persist-credentials: false/);
+  assert.match(diagnostic, /node scripts\/compare-address.js 3>&1 >\/dev\/null 2>&1/);
+  assert.doesNotMatch(diagnostic, /contents: write|GITHUB_OUTPUT|src\/prepare|R2_|SCHEDULE_D1|TOKEN|secrets\.DTEK_PROXY/);
   assert.ok(jobs);
   const [lookup, publish] = jobs.split('\n  publish:\n');
   assert.match(lookup, /continue-on-error: true/);
