@@ -225,7 +225,7 @@ const credentials = { DTEK_PROXY_USERNAME: 'PRIVATE_USER', DTEK_PROXY_PASSWORD: 
 const managed = { BRIGHT_DATA_FREE_CHECK: 'true', BRIGHT_DATA_BROWSER_USERNAME: 'brd-customer-PRIVATE-zone-test',
   BRIGHT_DATA_BROWSER_PASSWORD: 'PRIVATE:@/?' };
 
-test('Browser API filters only images, fonts and media before the UA lookup and reports provisional bytes', async t => {
+test('Browser API filters page assets before the UA lookup and reports provisional bytes', async t => {
   const run = lookupFixture(t);
   const listeners = process.listenerCount('SIGTERM');
   for (const [scenario, status] of [['success', 'ok'], ['country', 'location_unverified'], ['missing', 'location_unverified'],
@@ -274,7 +274,7 @@ test('Browser API filters only images, fonts and media before the UA lookup and 
     assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 15000 });
     assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
     assert.equal(typeof paused, 'function');
-    assert.deepEqual(patterns, ['Image', 'Font', 'Media'].map(resourceType => ({ resourceType })));
+    assert.deepEqual(patterns, ['Image', 'Font', 'Media', 'Stylesheet', 'Script'].map(resourceType => ({ resourceType })));
     const expected = ['Fetch.enable', 'https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
     if (!['country', 'missing'].includes(scenario)) expected.push('lookup');
     if (scenario === 'filter') {
@@ -294,7 +294,7 @@ test('Browser API filters only images, fonts and media before the UA lookup and 
   }
 });
 
-test('only dispensable CDP request types are aborted, independent of URL', async () => {
+test('Browser API skips presentation and analytics, keeping form, security and data requests', async () => {
   const remote = browserApi(managed, {});
   const sent = [];
   let paused;
@@ -307,11 +307,17 @@ test('only dispensable CDP request types are aborted, independent of URL', async
     await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
     for (const resourceType of ['Image', 'Font', 'Media', 'Document', 'Stylesheet', 'Script', 'XHR', 'Fetch', 'Other']) {
       const requestId = 'PRIVATE-' + resourceType;
-      const block = ['Image', 'Font', 'Media'].includes(resourceType);
+      const block = ['Image', 'Font', 'Media', 'Stylesheet'].includes(resourceType);
       await paused({ requestId, resourceType, request: { url: block ? '/asset' : '/ua/ajax?name=image.png' } });
       assert.deepEqual(sent.at(-1), block ? ['Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }]
         : ['Fetch.continueRequest', { requestId }]);
     }
+    for (const path of ['jquery.min.js', 'yii.js', 'schedule.js', '_Incapsula_Resource', 'captcha.js', 'main.js', 'bootstrap.min.js']) {
+      await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.dtek-krem.com.ua/js/' + path } });
+      assert.equal(sent.at(-1)[0], path === 'bootstrap.min.js' ? 'Fetch.failRequest' : 'Fetch.continueRequest');
+    }
+    await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.googletagmanager.com/gtm.js' } });
+    assert.equal(sent.at(-1)[0], 'Fetch.failRequest');
   } finally { await remote.close(); }
 });
 

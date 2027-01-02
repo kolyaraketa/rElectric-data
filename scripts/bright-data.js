@@ -1,6 +1,13 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
-const blockedTypes = ['Image', 'Font', 'Media'];
+const blockedTypes = ['Image', 'Font', 'Media', 'Stylesheet'];
+
+function optionalScript(url) {
+  const asset = URL.parse(url);
+  if (!asset) return false;
+  if (/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|maps\.googleapis\.com|maps\.gstatic\.com|connect\.facebook\.net|hotjar\.com|clarity\.ms|youtube\.com)$/.test(asset.hostname)) return true;
+  return /\/(?:jquery[.-])?(?:swiper|slick|bootstrap|select2|fancybox|owl\.carousel|inputmask|moment|highcharts|chart|leaflet|lightbox|flatpickr|datepicker|aos|wow|popper)(?:[.-][\w.-]+)?\.js$/i.test(asset.pathname);
+}
 
 // Only the explicitly selected diagnostic can open a managed browser.
 export function browserApi(env, diagnostic) {
@@ -28,17 +35,16 @@ export function browserApi(env, diagnostic) {
     diagnostic.failureStage = 'cdp_session';
     client = await page.context().newCDPSession(page);
     diagnostic.failureStage = 'resource_filter';
-    client.on('Fetch.requestPaused', async ({ requestId, resourceType }) => {
+    client.on('Fetch.requestPaused', async ({ requestId, resourceType, request }) => {
       try {
-        if (blockedTypes.includes(resourceType)) {
+        if (blockedTypes.includes(resourceType) || resourceType === 'Script' && optionalScript(request.url)) {
           await client.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
         } else await client.send('Fetch.continueRequest', { requestId });
       } catch {
         if (!closing && !page.isClosed()) onFilterError();
       }
     });
-    // Match by type so document, script and lookup requests never need interception.
-    await client.send('Fetch.enable', { patterns: blockedTypes.map(resourceType => ({ resourceType })) });
+    await client.send('Fetch.enable', { patterns: [...blockedTypes, 'Script'].map(resourceType => ({ resourceType })) });
   }
 
   // Leave time for disconnection during the five-second termination grace.

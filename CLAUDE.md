@@ -86,6 +86,12 @@ With the pinned Git object available, run `RELECTRIC_BASELINE_REPLAY=1 node --te
 
 ## Isolated building lookup
 
+**Five-minute diagnostic handoff (2027-01-02).** On `experiment/address-observer-proxy`, verified `b8a1981f5e1884fbc7aab85952fc736d50ec186d` (77 tests). Fresh UA observations cost 1,774,148 provisional bytes in run 53320242287 and 1,198,842 with images, fonts and media filtered in 53342233756. The document alone used 226,932 bytes. Final billing is pending. Target 800,000,000 bytes per 8,928 checks including failures and startup. Never reuse outage data.
+
+Current investigation only, per user authorization, superseding the earlier per-attempt and hard-cap checks below. Manual nonpublishing experiments, existing CAPTCHA-off zone, experimental commits and pushes only. Stop at 10 sequential sessions, 20,000,000 cumulative reported bytes or untrackable usage. This threshold cannot cap billing. No funding, production changes, scheduling or publication.
+
+This budget has used 0 sessions and 0 bytes. Bright Data documents a 60-minute maximum session and five-minute idle cutoff. First test CSS and optional script filtering on the original page. Then test sharing a page across fresh five-minute requests. Do not repeat the baseline.
+
 Configure `DTEK_CITY`, `DTEK_STREET` and `DTEK_BUILDING` as private Actions secrets with exact selection values. Each publication dispatch waits for the optional three-minute, read-only `observe` job. After checking the exact default branch, the runner checks only whether secrets are present. Missing configuration skips checkout, Node setup, dependency installation and browser startup. Partial configuration also produces a warning.
 
 Only the lookup step receives the three values. Checkout credentials are not persisted. The job installs the pinned Playwright development dependency and requires sandboxed runner Chrome. The lookup stops on protection challenges and has a 50-second limit plus a five-second termination grace period.
@@ -121,7 +127,7 @@ gh workflow run prepare.yml --repo kolyaraketa/rElectric-data --ref experiment/a
 
 The checkbox confirms manual checks. It cannot enforce a spending limit. Each dispatch runs `node scripts/diagnose-address.js bright-data` once. Match the dedicated zone and UTC step window privately against [Session Logs](https://docs.brightdata.com/products/scraping-browser/bandwidth). Sum final `bandwidth` bytes for all attempts, including failed sessions. Confirm the credit delta. Never retry a challenge.
 
-For a separately authorized bandwidth test, only the managed browser intercepts [images, fonts and media](https://docs.brightdata.com/products/scraping-browser/code-examples#optimizing-bandwidth-usage-with-browser-api) before navigation. Keep CSS, JavaScript, directory and address traffic intact. Require `ok`, UA and `providerAge: fresh` (under five minutes) for a successful comparison. Record timing, remote version, ASN, IP version and both [resource breakdowns](MODELS.md#building-emergency-projection). Compare provisional totals with the unfiltered run and reconcile final billing separately.
+For a separately authorized bandwidth test, the managed browser skips images, fonts, media, CSS and selected presentation and analytics scripts. Keep the original document, form, directory and address requests. Require `ok`, UA and `providerAge: fresh` (under five minutes) for a successful comparison. Record timing, remote version, ASN, IP version and both [resource breakdowns](MODELS.md#building-emergency-projection). Compare provisional totals with the unfiltered run and reconcile final billing separately.
 
 Use the inline street directory when present. If it is absent, the exact DTEK page must still provide jQuery, its same-origin AJAX endpoint and a nonempty CSRF token. Request `getStreets` once in that session. Require an exact city and street before `getHomeNum`, then select only the exact building. Both requests must finish before the same twelve-second deadline and each has a one MiB progress limit. Recheck the page identity and protection indicators after the building response. A malformed directory, protection page or access denial stops the lookup, including denials received during browser shutdown.
 
