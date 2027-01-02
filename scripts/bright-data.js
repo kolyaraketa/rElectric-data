@@ -98,6 +98,7 @@ export function browserApi(env, diagnostic, sleep = wait) {
       diagnostic.status = 'not_fresh';
       return false;
     }
+    const beforeBytes = evidence.provisionalBytes;
     if (!await measure(false)) {
       diagnostic.status = 'meter_unavailable';
       return false;
@@ -105,7 +106,7 @@ export function browserApi(env, diagnostic, sleep = wait) {
     firstAt ??= observedAt;
     lastAt = observedAt;
     const readings = evidence.readings ??= [];
-    readings.push({ spanMs: observedAt - firstAt, ageMs, bytes: evidence.provisionalBytes });
+    readings.push({ spanMs: observedAt - firstAt, ageMs, beforeBytes, bytes: evidence.provisionalBytes });
     // Measure the next scheduled slot even after an old update, never accept a partial series.
     if (readings.length === checks && readings.some(row => row.ageMs >= 300_000)) {
       diagnostic.status = 'not_fresh';
@@ -137,14 +138,15 @@ export function browserApi(env, diagnostic, sleep = wait) {
       if (!reachable) return false;
       diagnostic.failureStage = 'interval';
       diagnostic.status = 'session_ended';
-      if (!await measure(false)) {
-        diagnostic.status = 'meter_unavailable';
-        return false;
-      }
       await pause(Math.max(0, lastAt + 300_000 - Date.now()));
       location = undefined;
       if (!await locate()) {
         diagnostic.status = 'location_unverified';
+        return false;
+      }
+      // Separate background traffic, including the HEAD, from the next fresh lookup.
+      if (!await measure(false)) {
+        diagnostic.status = 'meter_unavailable';
         return false;
       }
       diagnostic.status = 'unknown';

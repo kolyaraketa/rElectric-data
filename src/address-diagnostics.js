@@ -49,7 +49,11 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
         if (Array.isArray(data.readings) && data.readings.length <= 11) {
           fields.readings = data.readings.flatMap(row => {
             if (![row?.spanMs, row?.ageMs, row?.bytes].every(n => Number.isSafeInteger(n) && n >= 0)) return [];
-            return [{ spanMs: encode(row.spanMs), ageMs: encode(row.ageMs), bytes: encode(row.bytes) }];
+            const result = { spanMs: encode(row.spanMs), ageMs: encode(row.ageMs), bytes: encode(row.bytes) };
+            if (Number.isSafeInteger(row.beforeBytes) && row.beforeBytes >= 0 && row.beforeBytes <= row.bytes) {
+              result.beforeBytes = encode(row.beforeBytes);
+            }
+            return [result];
           });
         }
         for (const key of ['sessionBreakdown', 'warmupBreakdown']) {

@@ -403,7 +403,7 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
       assert.equal(entry.providerAge, 'fresh');
       assert.deepEqual(entry.browserApi.readings, [
         { spanMs: '~A', ageMs: '~G~A~A~A~A', bytes: '~B~A~B' },
-        { spanMs: '~D~A~A~A~A~A', ageMs: '~G~A~A~A~A', bytes: '~B~A~D' },
+        { spanMs: '~D~A~A~A~A~A', ageMs: '~G~A~A~A~A', beforeBytes: '~B~A~C', bytes: '~B~A~D' },
       ]);
       assert.equal(entry.browserApi.provisionalBytes, '~B~A~E');
     }
