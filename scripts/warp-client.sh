@@ -18,8 +18,14 @@ finish() {
 }
 trap finish EXIT
 warp() {
-  local reply reason=cli_error
-  if reply=$(timeout 12s warp-cli --accept-tos "$@" 2>&1); then
+  local reply rc=0 reason=cli_error
+  if [[ "$WARP_TERMS_ACCEPTED" == true ]]; then set -- --accept-tos "$@"; fi
+  reply=$(timeout 12s warp-cli "$@" </dev/null 2>&1 | head -c 8192) || rc=$?
+  if grep -Eiq 'accept-tos|terms of service|do you agree|privacy policy' <<< "$reply"; then
+    report "stage=$stage reason=consent_prompt"
+    return 1
+  fi
+  if [[ $rc == 0 ]]; then
     printf '%s\n' "$reply"
     return
   fi
@@ -72,8 +78,6 @@ warp-cli proxy --help | grep -iw port
 warp-cli registration --help | grep -iw new
 warp-cli registration --help | grep -iw delete
 report 'help=accept_tos,mode_proxy,proxy_port,registration_new,registration_delete'
-stage=terms_required
-[[ "${WARP_TERMS_ACCEPTED:-false}" == true ]] || exit 1
 stage=service
 sudo systemctl start warp-svc
 sleep 2

@@ -417,11 +417,12 @@ test('only bounded read-only jobs install Playwright and launch sandboxed Chrome
   assert.match(diagnostic, /persist-credentials: false/);
   assert.match(diagnostic, /timeout --kill-after=5s 165s bash scripts\/warp-client.sh setup/);
   assert.match(diagnostic, /WARP_TERMS_ACCEPTED: \$\{\{ inputs.accept_warp_terms \}\}/);
-  assert.match(diagnostic, /if: always\(\)\s+timeout-minutes: 1\s+run: bash scripts\/warp-client.sh cleanup/);
+  assert.match(diagnostic, /if: always\(\)[\s\S]+run: bash scripts\/warp-client.sh cleanup/);
   assert.match(diagnostic, /unset DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD/);
   assert.match(diagnostic, /export DTEK_PROXY_SERVER=socks5:\/\/127\.0\.0\.1:40000/);
   const client = read('../scripts/warp-client.sh');
-  assert.ok(client.includes('WARP_TERMS_ACCEPTED') && client.indexOf('WARP_TERMS_ACCEPTED') < client.indexOf('warp registration new'));
+  assert.match(client, /if \[\[ "\$WARP_TERMS_ACCEPTED" == true \]\]; then set -- --accept-tos/);
+  assert.match(client, /warp-cli "\$@" <\/dev\/null/);
   assert.ok(client.includes('warp mode proxy') && client.indexOf('warp mode proxy') < client.indexOf('warp connect'));
   assert.match(client, /signed-by=/);
   assert.match(client, /warp registration delete/);

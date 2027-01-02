@@ -92,6 +92,8 @@ jobs:
       - name: Remove the temporary WARP registration and stop the client
         if: always()
         timeout-minutes: 1
+        env:
+          WARP_TERMS_ACCEPTED: ${{ inputs.accept_warp_terms }}
         run: bash scripts/warp-client.sh cleanup
 
   observe:
