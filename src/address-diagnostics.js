@@ -6,7 +6,8 @@ const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_ti
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
-const failureStages = new Set(['navigation', 'readiness', 'directory', 'request', 'response', 'record']);
+const failureStages = new Set(['browser_page', 'browser_version', 'cdp_session',
+  'navigation', 'readiness', 'directory', 'request', 'response', 'record']);
 const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
 
 // Numeric secret masks can reveal matching substrings and invalidate JSON numbers.

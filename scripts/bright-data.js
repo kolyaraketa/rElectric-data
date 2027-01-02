@@ -21,9 +21,10 @@ export function browserApi(env, diagnostic) {
   }
 
   async function configure(page) {
+    diagnostic.failureStage = 'browser_version';
     evidence.version = browser.version();
+    diagnostic.failureStage = 'cdp_session';
     client = await page.context().newCDPSession(page);
-    await client.send('Captcha.setAutoSolve', { autoSolve: false });
   }
 
   // Leave time for disconnection during the five-second termination grace.

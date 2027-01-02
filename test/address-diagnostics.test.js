@@ -225,14 +225,14 @@ const credentials = { DTEK_PROXY_USERNAME: 'PRIVATE_USER', DTEK_PROXY_PASSWORD: 
 const managed = { BRIGHT_DATA_FREE_CHECK: 'true', BRIGHT_DATA_BROWSER_USERNAME: 'brd-customer-PRIVATE-zone-test',
   BRIGHT_DATA_BROWSER_PASSWORD: 'PRIVATE:@/?' };
 
-test('Browser API uses one UA CDP handshake, the real lookup and bounded provider evidence', async t => {
+test('Browser API reaches the UA lookup with zone confirmation and no session solver command', async t => {
   const run = lookupFixture(t);
   const listeners = process.listenerCount('SIGTERM');
   for (const [scenario, status] of [['success', 'ok'], ['country', 'location_unverified'], ['missing', 'location_unverified'],
-    ['solver', 'browser_setup_failed'], ['denied with background', 'forbidden'], ['title', 'access_challenge'],
+    ['denied with background', 'forbidden'], ['title', 'access_challenge'],
     ['wrong id', 'unknown'], ['meter', 'ok']]) {
     const calls = [];
-    let endpoint, options, context, solver;
+    let endpoint, options, context;
     const connect = (browser, page, url, settings) => {
       endpoint = url;
       options = settings;
@@ -242,12 +242,9 @@ test('Browser API uses one UA CDP handshake, the real lookup and bounded provide
       page.goto = url => { calls.push(url); return goto(url); };
       page.evaluate = (...args) => { calls.push('lookup'); return evaluate(...args); };
       browser.close = () => { calls.push('close'); return close(); };
-      page.context = () => ({ newCDPSession: async () => ({ async send(name, params) {
+      page.context = () => ({ newCDPSession: async () => ({ async send(name) {
         calls.push(name);
-        if (name === 'Captcha.setAutoSolve') {
-          solver = params;
-          if (scenario === 'solver') throw Error(secret);
-        }
+        if (name === 'Captcha.setAutoSolve') throw Error(secret);
         if (name === 'Proxy.getGeolocation') return { result: { country: scenario === 'country' ? 'us' : 'ua',
           ip_version: 4, asn: scenario === 'missing' ? {} : { asnum: 123 }, ip: secret, geo: secret } };
         if (name === 'Browser.getBandwidth') {
@@ -263,17 +260,42 @@ test('Browser API uses one UA CDP handshake, the real lookup and bounded provide
     const basic = Buffer.from(managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-ua:' + managed.BRIGHT_DATA_BROWSER_PASSWORD).toString('base64');
     assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 15000 });
     assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
-    assert.deepEqual(solver, { autoSolve: false });
-    const expected = ['Captcha.setAutoSolve'];
-    if (scenario !== 'solver') expected.push('https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation');
-    if (!['solver', 'country', 'missing'].includes(scenario)) expected.push('lookup');
+    const expected = ['https://www.dtek-krem.com.ua/ua/shutdowns', 'Proxy.getGeolocation'];
+    if (!['country', 'missing'].includes(scenario)) expected.push('lookup');
     assert.deepEqual(calls, [...expected, 'Browser.getBandwidth', 'close']);
     assert.equal(process.listenerCount('SIGTERM'), listeners);
     assert.equal(entry.status, status, scenario);
     assert.equal(sample, status === 'ok' ? ['normal', now - 300000, now].join(',') : null);
     assert.deepEqual(entry.browserApi, { version: '~B~E~F.~A.~B.~C',
-      ...(['solver', 'missing'].includes(scenario) ? {} : { country: scenario === 'country' ? 'US' : 'UA', asn: '~B~C~D', ipVersion: '~E' }),
+      ...(scenario === 'missing' ? {} : { country: scenario === 'country' ? 'US' : 'UA', asn: '~B~C~D', ipVersion: '~E' }),
       ...(scenario === 'meter' ? {} : { provisionalBytes: '~B~C~A', overheadBytes: '~B~C', warmupBytes: '~D~E' }) });
+  }
+});
+
+test('Browser API setup errors report the failed stage, close once and stop before navigation', async t => {
+  const run = lookupFixture(t);
+  const stages = ['browser_page', 'browser_version', 'cdp_session'];
+  for (const failure of stages) {
+    const calls = [];
+    function step(stage, value) {
+      calls.push(stage);
+      if (stage === failure) throw Error(secret);
+      return value;
+    }
+    const connect = (browser, page) => {
+      browser.newPage = async () => step('browser_page', page);
+      browser.version = () => step('browser_version', '145.0.1.2');
+      page.context = () => ({ newCDPSession: async () => step('cdp_session') });
+      page.goto = async () => step('navigation');
+      browser.close = async () => step('close');
+      return browser;
+    };
+    const { sample, launches, entry } = await run({ env: managed, connect });
+    assert.deepEqual(calls, [...stages.slice(0, stages.indexOf(failure) + 1), 'close']);
+    assert.deepEqual(launches, []);
+    assert.equal(sample, null);
+    assert.equal(entry.status, 'browser_setup_failed');
+    assert.equal(entry.failureStage, failure);
   }
 });
 
@@ -282,7 +304,7 @@ test('Browser API is opt-in, rejects mixed routes and never retries failed conne
   assert.equal((await run({ env: managed })).launches.length, 1);
   let attempts = 0;
   const connect = () => { attempts++; throw Error(secret); };
-  for (const patch of [{ BRIGHT_DATA_FREE_CHECK: '' }, { BRIGHT_DATA_BROWSER_PASSWORD: '' },
+  for (const patch of [{ BRIGHT_DATA_FREE_CHECK: undefined }, { BRIGHT_DATA_FREE_CHECK: 'false' }, { BRIGHT_DATA_BROWSER_PASSWORD: '' },
     { BRIGHT_DATA_BROWSER_USERNAME: managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-us' }]) {
     await assert.rejects(run({ env: { ...managed, ...patch }, connect }), { message: 'Browser launch failed' });
   }
@@ -632,11 +654,11 @@ test('Browser API termination closes once even when metering stalls', async () =
   await remote.configure({ context: () => ({ newCDPSession: async () => client }) });
   const terminate = process.listeners('SIGTERM').find(listener => !prior.includes(listener));
   terminate();
-  assert.deepEqual(calls, ['Captcha.setAutoSolve', 'Browser.getBandwidth']);
+  assert.deepEqual(calls, ['Browser.getBandwidth']);
   const timeout = setTimeout(() => assert.fail('shutdown exceeded grace'), 4900);
   try {
     await remote.close();
-    assert.deepEqual(calls, ['Captcha.setAutoSolve', 'Browser.getBandwidth', 'close']);
+    assert.deepEqual(calls, ['Browser.getBandwidth', 'close']);
     assert.deepEqual(process.listeners('SIGTERM'), prior);
   } finally { clearTimeout(timeout); }
 });

@@ -192,6 +192,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
 
   try {
     diagnostic.status = remote ? 'browser_setup_failed' : 'unknown';
+    if (remote) diagnostic.failureStage = 'browser_page';
     const page = await browser.newPage({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
     await remote?.configure(page);
     diagnostic.status = 'unknown';
