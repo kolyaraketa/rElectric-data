@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { buildingLookup, selectBuilding } from '../scripts/observe-address.js';
-import { compare, egress } from '../scripts/compare-address.js';
+import { compare, egress, warpTrace } from '../scripts/compare-address.js';
 import { addressObservation, jobObservation, withAddress } from '../src/address.js';
 import { validateCheckpoint } from '../src/checkpoint.js';
 import { hash } from '../src/schedule.js';
@@ -370,7 +370,7 @@ test('shares the publication generation and preserves a concurrent schedule and 
   assert.deepEqual(next.state.events, state.events);
 });
 
-test('neutral checks retain only verified exit fields and comparisons stop on rate limits', async () => {
+test('neutral and Cloudflare trace checks return only allowlisted egress fields', () => {
   const ip = '192.0.2.1';
   const expected = { ip, country: 'UA', asn: 64500 };
   assert.deepEqual(egress({ ip, country_code: 'UA', connection: { asn: 64500 }, city: 'private' }), expected);
@@ -378,23 +378,33 @@ test('neutral checks retain only verified exit fields and comparisons stop on ra
   for (const bad of [{ ip: 'private' }, { country: 'UA\nprivate' }, { asn: -1 }, { asn: null }]) {
     assert.equal(egress({ ip, country: 'UA', connection: { asn: 64500, ...bad }, ...bad }), null);
   }
-  const check = async (id, env) => {
-    assert.deepEqual(Object.keys(env), id ? ['DTEK_PROXY_SERVER'] : []);
-    if (id === 1) return;
-    return { ip: '192.0.2.' + id, country: id ? 'UA' : 'US', asn: id === 4 ? 64501 : 64500 };
+  assert.deepEqual(warpTrace('ip=192.0.2.1\nwarp=on\nprivate=hidden'), { ip, warp: 'on' });
+  assert.deepEqual(warpTrace('ip=::1\nwarp=off\n'), { ip: '::1', warp: 'off' });
+  for (const text of ['ip=private\nwarp=on', 'ip=::1\nwarp=unknown', 'warp=on']) assert.equal(warpTrace(text), null);
+});
+
+test('only a verified WARP success repeats once with fresh direct controls and no proxy credentials', async () => {
+  const server = 'socks5://127.0.0.1:40000';
+  const check = (id, env) => {
+    assert.deepEqual(env, id ? { DTEK_PROXY_SERVER: server } : {});
+    return { ip: '192.0.2.' + (id + 1) };
   };
-  const all = [];
-  await compare(async id => ({ ip: '192.0.2.' + id, country: 'UA', asn: 64500 + id }), id => all.push(id));
-  assert.deepEqual(all, [0, 1, 0, 2, 0, 3, 0]);
-  for (const [stop, order] of [[false, [0, 2, 0, 3, 0, 4, 0]], [true, [0, 2]]]) {
-    const seen = [];
-    await compare(check, (id, env) => {
-      assert.deepEqual(Object.keys(env), id ? ['DTEK_PROXY_SERVER'] : []);
+  for (const [status, order] of [['ok', [0, 1, 0, 0, 1, 0]], ['access_challenge', [0, 1, 0]],
+    ['proxy_failure', [0, 1, 0]], ['stale', [0, 1, 0]], ['rate_limited', [0, 1]]]) {
+    const seen = [], delays = [], checks = [];
+    await compare((id, env) => { checks.push(id); return check(id, env); }, (id, env) => {
+      check(id, env);
       seen.push(id);
-      return stop && id ? 'rate_limited' : 'forbidden';
-    });
+      return id ? status : 'forbidden';
+    }, server, ms => delays.push(ms));
     assert.deepEqual(seen, order);
+    assert.deepEqual(checks, order);
+    assert.equal(delays.length, status === 'ok' ? 1 : 0);
+    if (delays.length) assert.ok(delays[0] > 299000 && delays[0] <= 300000);
   }
+  await assert.rejects(compare(check, assert.fail, 'socks5://example.invalid:40000'), /Unexpected WARP/);
+  assert.equal(await compare(() => undefined, assert.fail, server), false);
+  assert.equal(await compare(() => ({ ip: '192.0.2.1' }), assert.fail, server), false);
 });
 
 test('only bounded read-only jobs install Playwright and launch sandboxed Chrome', () => {
@@ -405,6 +415,16 @@ test('only bounded read-only jobs install Playwright and launch sandboxed Chrome
   assert.match(diagnostic, /github\.ref == 'refs\/heads\/experiment\/address-observer-proxy'/);
   assert.match(diagnostic, /github\.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.bootstrap/);
   assert.match(diagnostic, /persist-credentials: false/);
+  assert.match(diagnostic, /timeout --kill-after=5s 165s bash scripts\/warp-client.sh setup/);
+  assert.match(diagnostic, /WARP_TERMS_ACCEPTED: \$\{\{ inputs.accept_warp_terms \}\}/);
+  assert.match(diagnostic, /if: always\(\)\s+timeout-minutes: 1\s+run: bash scripts\/warp-client.sh cleanup/);
+  assert.match(diagnostic, /unset DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD/);
+  assert.match(diagnostic, /export DTEK_PROXY_SERVER=socks5:\/\/127\.0\.0\.1:40000/);
+  const client = read('../scripts/warp-client.sh');
+  assert.ok(client.includes('WARP_TERMS_ACCEPTED') && client.indexOf('WARP_TERMS_ACCEPTED') < client.indexOf('warp registration new'));
+  assert.ok(client.includes('warp mode proxy') && client.indexOf('warp mode proxy') < client.indexOf('warp connect'));
+  assert.match(client, /signed-by=/);
+  assert.match(client, /warp registration delete/);
   assert.match(diagnostic, /node scripts\/compare-address.js 3>&1 >\/dev\/null 2>&1/);
   assert.doesNotMatch(diagnostic, /contents: write|GITHUB_OUTPUT|src\/prepare|R2_|SCHEDULE_D1|TOKEN|secrets\.DTEK_PROXY/);
   assert.ok(jobs);
