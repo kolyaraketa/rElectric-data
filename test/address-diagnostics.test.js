@@ -144,7 +144,7 @@ function lookupFixture(t) {
   Object.assign(globalThis, globals);
   t.after(() => { for (const key in globals) delete globalThis[key]; });
 
-  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1, env, connect } = {}) => {
+  return async ({ fallback = false, stage = 'request', fault, lateDenial, duration = fallback ? 9001 : 1, env, connect, sleep } = {}) => {
     const handlers = {}, main = {}, diagnostic = {};
     const page = {
       mainFrame: () => main, on(name, fn) { handlers[name] = fn; },
@@ -214,7 +214,7 @@ function lookupFixture(t) {
     const launches = [];
     const chromium = { async launch(options) { launches.push(options); return browser; },
       connectOverCDP: (url, options) => connect(browser, page, url, options) };
-    const remote = connect && browserApi(env, diagnostic);
+    const remote = connect && browserApi(env, diagnostic, sleep);
     const sample = await observe(['fixture', 'test street', 'target'], { chromium }, diagnostic, env, remote);
     return { sample, entry: logged('observe', diagnostic), closed: page.closed, launches };
   };
@@ -271,7 +271,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
     assert.deepEqual(launches, []);
     assert.equal(endpoint, 'wss://brd.superproxy.io:9222');
     const basic = Buffer.from(managed.BRIGHT_DATA_BROWSER_USERNAME + '-country-ua:' + managed.BRIGHT_DATA_BROWSER_PASSWORD).toString('base64');
-    assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 15000 });
+    assert.deepEqual(options, { headers: { Authorization: 'Basic ' + basic }, timeout: 30000 });
     assert.deepEqual(context, { locale: 'uk-UA', timezoneId: 'Europe/Kyiv', acceptDownloads: false });
     assert.equal(typeof paused, 'function');
     assert.deepEqual(patterns, ['Image', 'Font', 'Media', 'Stylesheet', 'Script'].map(resourceType => ({ resourceType })));
@@ -319,6 +319,69 @@ test('Browser API skips presentation and analytics, keeping form, security and d
     await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.googletagmanager.com/gtm.js' } });
     assert.equal(sent.at(-1)[0], 'Fetch.failRequest');
   } finally { await remote.close(); }
+});
+
+test('a reused UA page requires a new pair of owned POSTs and a fresh update every five minutes', async t => {
+  const run = lookupFixture(t);
+  for (const [fault, status] of [['none', 'ok'], ['old', 'not_fresh'], ['early', 'not_fresh'],
+    ['location', 'location_unverified'], ['meter', 'meter_unavailable'], ['duplicate', 'unknown'], ['closed', 'session_ended']]) {
+    const ids = [], delays = [];
+    let requests = 0, navigations = 0, locations = 0, closed = 0, reads = 0, first, onClose;
+    let clock = now - 240_000;
+    Date.now.mock.mockImplementation(() => clock);
+    const sleep = async (ms, _, { signal }) => {
+      delays.push(ms);
+      if (fault === 'closed') onClose();
+      signal.throwIfAborted();
+      clock += fault === 'early' ? ms - 100 : ms;
+    };
+    const connect = (browser, page) => {
+      const { goto, on, evaluate } = page;
+      page.goto = url => { navigations++; return goto(url); };
+      page.once = (_, handler) => { onClose = handler; };
+      page.off = () => { onClose = null; };
+      page.isClosed = () => false;
+      page.on = (name, handler) => on(name, name === 'request' ? request => {
+        first ??= request;
+        ids.push(request.headers()['x-request-id']);
+        handler(request);
+        if (fault === 'duplicate' && ids.length === 4) handler(first);
+      } : handler);
+      page.evaluate = async (...args) => {
+        const result = await evaluate(...args);
+        if (++requests === 2 && fault !== 'old') result.updateTimestamp = '19:10 25.12.2026';
+        return result;
+      };
+      browser.version = () => '158.0.0.0';
+      browser.close = async () => { closed++; };
+      page.context = () => ({ newCDPSession: async () => ({ on() {}, async send(command) {
+        if (command === 'Proxy.getGeolocation') return { result: { asn: { asnum: 100 }, ip_version: 4,
+          country: ++locations === 2 && fault === 'location' ? 'US' : 'UA' } };
+        if (command === 'Browser.getBandwidth') {
+          if (++reads === 2 && fault === 'meter') throw Error(secret);
+          return { bandwidth: { total: 100 + reads } };
+        }
+      } }) });
+      return browser;
+    };
+    const { sample, entry } = await run({ env: { ...managed, BRIGHT_DATA_CHECKS: '2' }, connect, fallback: true, sleep });
+    assert.equal(entry.status, status, fault);
+    assert.equal(closed, 1);
+    assert.equal(navigations, 1);
+    assert.equal(sample !== null, status === 'ok');
+    assert.equal(new Set(ids).size, ids.length);
+    if (status === 'ok') {
+      assert.deepEqual(delays, [150000, 150000]);
+      assert.equal(ids.length, 4);
+      assert.equal(locations, 2);
+      assert.equal(entry.providerAge, 'fresh');
+      assert.equal(entry.browserApi.freshChecks, '~C');
+      assert.equal(entry.browserApi.spanMs, '~D~A~A~A~A~A');
+      assert.equal(entry.browserApi.firstBytes, '~B~A~B');
+      assert.equal(entry.browserApi.peakIncrementBytes, '~C');
+      assert.equal(entry.browserApi.provisionalBytes, '~B~A~E');
+    }
+  }
 });
 
 test('Browser API setup errors report the failed stage, close once and stop before navigation', async t => {
@@ -736,14 +799,16 @@ test('local diagnostics isolate the transfer, hide browser output and enforce th
       await new Promise(() => {});
     } else if (process.env.HANG) {
       const timer = setTimeout;
-      globalThis.setTimeout = (run, ms) => timer(run, ms === 50000 ? 750 : ms === 5000 ? 50 : ms);
+      globalThis.setTimeout = (run, ms) => timer(run, [50000, 70000, 390000].includes(ms) ? 750 : ms === 5000 ? 50 : ms);
     }
   `;
   for (const [route, env, status] of [
     ['direct', {}, 'ok'], ['proxy', { DTEK_PROXY_SERVER: server }, 'ok'],
     ['proxy', {}, 'invalid_route'], ['direct', { DTEK_PROXY_SERVER: server }, 'invalid_route'],
     ['bright-data', { DTEK_PROXY_SERVER: server }, 'invalid_route'],
-    ['bright-data', { HANG: 'yes' }, 'observation_timeout'],
+    ['bright-data', { BRIGHT_DATA_CHECKS: '0' }, 'invalid_browser_api'],
+    ['bright-data', { BRIGHT_DATA_CHECKS: '12' }, 'invalid_browser_api'],
+    ['bright-data', { BRIGHT_DATA_CHECKS: '2', HANG: 'yes' }, 'observation_timeout'],
     ['bright-data', { HANG: 'malformed' }, 'observation_timeout'],
     ['proxy', { DTEK_PROXY_SERVER: server, HANG: 'yes' }, 'observation_timeout'],
   ]) {

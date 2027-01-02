@@ -419,6 +419,8 @@ test('only bounded read-only jobs install Playwright and launch sandboxed Chrome
   const [setupBrowser, rest] = diagnostic.split('      - name: Diagnose one Ukrainian Browser API session');
   const [browser, warp] = rest.split('      - name: Set up consumer WARP');
   assert.match(browser, /if: inputs.bright_data_free_check/);
+  assert.match(browser, /BRIGHT_DATA_CHECKS: \$\{\{ inputs.bright_data_checks \}\}/);
+  assert.match(browser, /timeout-minutes: 56/);
   assert.match(browser, /secrets.BRIGHT_DATA_BROWSER_USERNAME[\s\S]+secrets.BRIGHT_DATA_BROWSER_PASSWORD/);
   assert.match(browser, /unset DTEK_PROXY_SERVER DTEK_PROXY_USERNAME DTEK_PROXY_PASSWORD/);
   assert.match(browser, /node scripts\/diagnose-address.js bright-data/);

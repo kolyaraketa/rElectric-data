@@ -168,13 +168,13 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
     diagnostic.status = options.error ?? 'invalid_route';
     return null;
   }
-  const lookup = buildingLookup(inputs);
+  let lookup = buildingLookup(inputs);
   diagnostic.status = 'launch_failed';
   const browser = await timed(diagnostic, 'startupMs', () => remote ? remote.connect(chromium) : chromium.launch(options))
     .catch(() => { throw new Error('Browser launch failed'); });
   const endpoint = new URL('/ua/ajax', url).href;
-  const building = { stage: 'request', id: lookup.requestId };
-  const directory = { stage: 'directory', id: lookup.directoryId };
+  let building, directory;
+  const owners = new Map();
   let stopped, body, observedAt;
   let navigationFailed = false, ambiguous = false;
   const unique = form => form.request !== undefined && !ambiguous && !form.duplicate;
@@ -268,28 +268,45 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
       try {
         const form = lookupForm(request);
         if (form === null) ambiguous = true;
-        if (form && request.headers()['x-request-id'] === form.id) {
-          if (form.request) form.duplicate = true;
-          form.request = request;
-          diagnostic.failureStage = form.stage;
+        const owner = form && owners.get(request.headers()['x-request-id']);
+        if (owner && owner.stage === form.stage) {
+          if (owner !== form) ambiguous = true;
+          if (owner.request) owner.duplicate = true;
+          owner.request = request;
+          diagnostic.failureStage = owner.stage;
         }
       } catch { ambiguous = true; }
     });
-    body = await timed(diagnostic, 'lookupMs', () => page.evaluate(selectBuilding, lookup));
-    if (stopped) return null;
-    if (body?.failure || body?.httpStatus !== undefined) {
-      diagnostic.failureStage = body.failureStage ?? diagnostic.failureStage;
-      const form = body.failureStage === 'directory' ? directory : building;
-      if (denials.includes(body.httpStatus)) diagnostic.deniedRequest = unique(form) ? 'lookup' : 'unknown';
-      const failed = body.httpStatus === 0 && unique(form) && networkErrors.has(form.request.failure()?.errorText);
-      diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus, options.proxy));
-      return null;
-    }
-    if (page.url() !== url) {
+    for (let i = 0; i < (remote?.checks ?? 1); i++) {
+      if (i) {
+        if (!await remote.next(page) || stopped || ambiguous || building.duplicate || directory.duplicate || page.url() !== url) return null;
+        lookup = buildingLookup(inputs);
+      }
       diagnostic.failureStage = 'readiness';
-      return null;
+      building = { stage: 'request' };
+      directory = { stage: 'directory' };
+      owners.set(lookup.requestId, building);
+      owners.set(lookup.directoryId, directory);
+      body = await timed(diagnostic, 'lookupMs', () => page.evaluate(selectBuilding, lookup));
+      if (stopped) return null;
+      if (body?.failure || body?.httpStatus !== undefined) {
+        diagnostic.failureStage = body.failureStage ?? diagnostic.failureStage;
+        const form = body.failureStage === 'directory' ? directory : building;
+        if (denials.includes(body.httpStatus)) diagnostic.deniedRequest = unique(form) ? 'lookup' : 'unknown';
+        const failed = body.httpStatus === 0 && unique(form) && networkErrors.has(form.request.failure()?.errorText);
+        diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus, options.proxy));
+        return null;
+      }
+      if (page.url() !== url) {
+        diagnostic.failureStage = 'readiness';
+        return null;
+      }
+      observedAt = Date.now();
+      if (remote?.checks > 1) {
+        if (!admit() || !await remote.record(observedAt, diagnostic.ageMs) || stopped) return null;
+        diagnostic.status = 'unknown';
+      }
     }
-    observedAt = Date.now();
   } catch (error) {
     if (!stopped && diagnostic.navigationMs !== undefined && diagnostic.lookupMs === undefined) {
       if (error instanceof errors.TimeoutError) diagnostic.status = 'navigation_timeout';
@@ -304,12 +321,16 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
 
   // The page can still report a denial or a duplicate while Chrome is shutting down.
   if (stopped) return null;
-  diagnostic.failureStage = 'directory';
-  if (typeof body?.usedDirectory !== 'boolean' || body.usedDirectory && !verified(directory)) return null;
-  diagnostic.failureStage = 'request';
-  if (!verified(building)) return null;
-  diagnostic.failureStage = 'record';
-  return addressObservation(body, observedAt, diagnostic);
+  return admit();
+
+  function admit() {
+    diagnostic.failureStage = 'directory';
+    if (typeof body?.usedDirectory !== 'boolean' || body.usedDirectory && !verified(directory)) return null;
+    diagnostic.failureStage = 'request';
+    if (!verified(building)) return null;
+    diagnostic.failureStage = 'record';
+    return addressObservation(body, observedAt, diagnostic);
+  }
 }
 
 if (import.meta.main) {

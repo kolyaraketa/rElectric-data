@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { devNull } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { reportAddress } from '../src/address-diagnostics.js';
+import { checkCount } from './bright-data.js';
 
 function fail(status) {
   process.exitCode = 1;
@@ -13,6 +14,8 @@ const brightData = process.argv[2] === 'bright-data';
 const route = DTEK_PROXY_SERVER || DTEK_PROXY_USERNAME || DTEK_PROXY_PASSWORD ? 'proxy' : brightData ? 'bright-data' : 'direct';
 if (process.argv.length !== 3 || process.argv[2] !== route) {
   fail('invalid_route');
+} else if (brightData && !checkCount(process.env)) {
+  fail('invalid_browser_api');
 } else {
   // Match the read-only job. Discard the transfer even when Actions supplies GITHUB_OUTPUT.
   const observer = fileURLToPath(new URL('./observe-address.js', import.meta.url));
@@ -24,7 +27,7 @@ if (process.argv.length !== 3 || process.argv[2] !== route) {
   const deadline = setTimeout(() => {
     child.kill('SIGTERM');
     grace = setTimeout(() => child.kill('SIGKILL'), 5000);
-  }, 50_000);
+  }, brightData ? 70_000 + (checkCount(process.env) - 1) * 320_000 : 50_000);
   child.on('error', () => fail('internal_error'));
   child.on('close', code => {
     clearTimeout(deadline);
