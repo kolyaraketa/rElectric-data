@@ -305,7 +305,8 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
       }
       observedAt = Date.now();
       if (remote?.checks > 1) {
-        if (!admit() || !await remote.record(observedAt, diagnostic.ageMs) || stopped) return null;
+        if (!admit() && !['not_fresh', 'stale'].includes(diagnostic.status)) return null;
+        if (!await remote.record(observedAt, diagnostic.ageMs) || stopped) return null;
         diagnostic.status = 'unknown';
       }
     }
@@ -331,7 +332,12 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
     diagnostic.failureStage = 'request';
     if (!verified(building)) return null;
     diagnostic.failureStage = 'record';
-    return addressObservation(body, observedAt, diagnostic);
+    const sample = addressObservation(body, observedAt, diagnostic);
+    if (sample && remote && diagnostic.ageMs >= 300_000) {
+      diagnostic.status = 'not_fresh';
+      return null;
+    }
+    return sample;
   }
 }
 

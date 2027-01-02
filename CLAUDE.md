@@ -92,7 +92,7 @@ Current investigation only, per user authorization, superseding the earlier per-
 
 Run 53344017950 (`5e4c251`) stopped at connection after 15.38 s, before navigation. The 19:07:51 dashboard row (0 B, no navigation) is plausible but outside the 19:07:45 UTC job end. Billing unconfirmed. Reserve 2 MB for this attempt. Existing CAPTCHA-OFF confirmation and a 4,990-credit reading are on record.
 
-Run 53344787311 (`59053ff`) reached UA record validation at 631,333 B but returned a 10–15 minute old update. Rejected before any repeat. Two attempts used, 2,631,333 B counted with reserve. Next, test explicit no-cache POSTs and skip general UI bundles.
+Run 53344787311 (`59053ff`) reached UA record validation at 631,333 B but returned a 10–15 minute old update. Rejected before any repeat. Run 53344972766 (`9056952`) skipped generic UI bundles and explicitly revalidated POSTs. It used 581,739 B and again returned a 10–15 minute old update. Both were rejected. Three attempts used, 3,213,072 B counted including reserve. Next, measure three fixed five-minute slots even if the source clock lags. Accept only a complete fresh series.
 
 Configure `DTEK_CITY`, `DTEK_STREET` and `DTEK_BUILDING` as private Actions secrets with exact selection values. Each publication dispatch waits for the optional three-minute, read-only `observe` job. After checking the exact default branch, the runner checks only whether secrets are present. Missing configuration skips checkout, Node setup, dependency installation and browser startup. Partial configuration also produces a warning.
 

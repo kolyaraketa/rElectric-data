@@ -41,8 +41,14 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
         if (typeof data.version === 'string' && /^\d{1,4}(\.\d{1,6}){3}$/.test(data.version)) fields.version = encode(data.version);
         if (typeof data.country === 'string' && /^[A-Z]{2}$/.test(data.country)) fields.country = data.country;
         for (const key of ['asn', 'ipVersion', 'provisionalBytes', 'payloadBytes', 'warmupBytes', 'overheadBytes',
-          'sessionBytes', 'clientHiddenBytes', 'firstBytes', 'peakIncrementBytes', 'spanMs', 'maxAgeMs', 'freshChecks']) {
+          'sessionBytes', 'clientHiddenBytes']) {
           if (Number.isSafeInteger(data[key]) && data[key] >= 0) fields[key] = encode(data[key]);
+        }
+        if (Array.isArray(data.readings) && data.readings.length <= 11) {
+          fields.readings = data.readings.flatMap(row => {
+            if (![row?.spanMs, row?.ageMs, row?.bytes].every(n => Number.isSafeInteger(n) && n >= 0)) return [];
+            return [{ spanMs: encode(row.spanMs), ageMs: encode(row.ageMs), bytes: encode(row.bytes) }];
+          });
         }
         for (const key of ['sessionBreakdown', 'warmupBreakdown']) {
           for (const type of ['document', 'script', 'stylesheet', 'image', 'font', 'media', 'other']) {

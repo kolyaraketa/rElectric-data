@@ -245,6 +245,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
       page.evaluate = async (...args) => {
         calls.push('lookup');
         const body = await evaluate(...args);
+        if (body?.result) body.updateTimestamp = '19:06 25.12.2026';
         if (scenario === 'filter') await paused({ requestId: secret, resourceType: 'Image' });
         return body;
       };
@@ -285,7 +286,7 @@ test('Browser API filters page assets before the UA lookup and reports provision
     assert.deepEqual(calls, [...expected, 'Browser.getBandwidth', 'close']);
     assert.equal(process.listenerCount('SIGTERM'), listeners);
     assert.equal(entry.status, status, scenario);
-    assert.equal(sample, status === 'ok' ? ['normal', now - 300000, now].join(',') : null);
+    assert.equal(sample, status === 'ok' ? ['normal', now - 240000, now].join(',') : null);
     assert.deepEqual(entry.browserApi, { version: '~B~E~F.~A.~B.~C',
       ...(scenario === 'missing' ? {} : { country: scenario === 'country' ? 'US' : 'UA', asn: '~B~C~D', ipVersion: '~E' }),
       ...(scenario === 'meter' ? {} : { provisionalBytes: '~B~C~A', payloadBytes: '~B~A~I', overheadBytes: '~B~C',
@@ -324,7 +325,7 @@ test('Browser API skips presentation and analytics, keeping form, security and d
 
 test('a reused UA page requires a new pair of owned POSTs and a fresh update every five minutes', async t => {
   const run = lookupFixture(t);
-  for (const [fault, status] of [['none', 'ok'], ['old', 'not_fresh'], ['early', 'not_fresh'],
+  for (const [fault, status] of [['none', 'ok'], ['old', 'not_fresh'], ['first old', 'not_fresh'], ['early', 'not_fresh'],
     ['location', 'location_unverified'], ['meter', 'meter_unavailable'], ['duplicate', 'unknown'], ['closed', 'session_ended']]) {
     const ids = [], delays = [];
     let requests = 0, navigations = 0, locations = 0, closed = 0, reads = 0, first, onClose;
@@ -351,6 +352,7 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
       page.evaluate = async (...args) => {
         const result = await evaluate(...args);
         if (++requests === 2 && fault !== 'old') result.updateTimestamp = '19:10 25.12.2026';
+        if (requests === 1 && fault === 'first old') result.updateTimestamp = '19:01 25.12.2026';
         return result;
       };
       browser.version = () => '158.0.0.0';
@@ -371,15 +373,19 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
     assert.equal(navigations, 1);
     assert.equal(sample !== null, status === 'ok');
     assert.equal(new Set(ids).size, ids.length);
+    if (fault === 'first old') {
+      assert.equal(entry.browserApi.readings.length, 2);
+      assert.equal(entry.providerAge, 'fresh');
+    }
     if (status === 'ok') {
       assert.deepEqual(delays, [150000, 150000]);
       assert.equal(ids.length, 4);
       assert.equal(locations, 2);
       assert.equal(entry.providerAge, 'fresh');
-      assert.equal(entry.browserApi.freshChecks, '~C');
-      assert.equal(entry.browserApi.spanMs, '~D~A~A~A~A~A');
-      assert.equal(entry.browserApi.firstBytes, '~B~A~B');
-      assert.equal(entry.browserApi.peakIncrementBytes, '~C');
+      assert.deepEqual(entry.browserApi.readings, [
+        { spanMs: '~A', ageMs: '~G~A~A~A~A', bytes: '~B~A~B' },
+        { spanMs: '~D~A~A~A~A~A', ageMs: '~G~A~A~A~A', bytes: '~B~A~D' },
+      ]);
       assert.equal(entry.browserApi.provisionalBytes, '~B~A~E');
     }
   }
@@ -429,6 +435,9 @@ test('Browser API is opt-in, rejects mixed routes and never retries failed conne
   assert.equal(attempts, 0);
   await assert.rejects(run({ env: managed, connect }), { message: 'Browser launch failed' });
   assert.equal(attempts, 1);
+  const readings = [{ spanMs: 0, ageMs: 1, bytes: 2, data: secret }, { ageMs: 1, bytes: secret }, null];
+  assert.deepEqual(logged('observe', { browserApi: { readings } }).browserApi.readings,
+    [{ spanMs: '~A', ageMs: '~B', bytes: '~C' }]);
   assert.deepEqual(logged('observe', { browserApi: { version: secret, country: secret, asn: secret,
     provisionalBytes: -1, ip: secret, session: secret, overheadBytes: NaN, warmupBytes: Infinity,
     clientHiddenBytes: secret, sessionBytes: '123', payloadBytes: 0.5, warmupBreakdown: { image: -1, other: 2 ** 53 },

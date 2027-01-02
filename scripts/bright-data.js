@@ -23,7 +23,7 @@ export function browserApi(env, diagnostic, sleep = wait) {
   const evidence = diagnostic.browserApi = {};
   const checks = checkCount(env);
   let browser, client, location, measurement, closing;
-  let firstAt, lastAt, lastBytes;
+  let firstAt, lastAt;
 
   async function connect(chromium) {
     if (!checks || env.BRIGHT_DATA_FREE_CHECK !== 'true' || !/^brd-customer-\w+-zone-\w+$/.test(user)
@@ -98,7 +98,7 @@ export function browserApi(env, diagnostic, sleep = wait) {
   }
 
   async function record(observedAt, ageMs) {
-    if (ageMs >= 300_000 || lastAt !== undefined && observedAt - lastAt < 300_000) {
+    if (!Number.isSafeInteger(ageMs) || ageMs < 0 || lastAt !== undefined && observedAt - lastAt < 300_000) {
       diagnostic.status = 'not_fresh';
       return false;
     }
@@ -108,14 +108,13 @@ export function browserApi(env, diagnostic, sleep = wait) {
     }
     firstAt ??= observedAt;
     lastAt = observedAt;
-    evidence.spanMs = observedAt - firstAt;
-    evidence.maxAgeMs = Math.max(evidence.maxAgeMs ?? 0, ageMs);
-    evidence.freshChecks = (evidence.freshChecks ?? 0) + 1;
-    evidence.firstBytes ??= evidence.provisionalBytes;
-    if (lastBytes !== undefined) {
-      evidence.peakIncrementBytes = Math.max(evidence.peakIncrementBytes ?? 0, evidence.provisionalBytes - lastBytes);
+    const readings = evidence.readings ??= [];
+    readings.push({ spanMs: observedAt - firstAt, ageMs, bytes: evidence.provisionalBytes });
+    // Measure the next scheduled slot even after an old update, never accept a partial series.
+    if (readings.length === checks && readings.some(row => row.ageMs >= 300_000)) {
+      diagnostic.status = 'not_fresh';
+      return false;
     }
-    lastBytes = evidence.provisionalBytes;
     return true;
   }
 
