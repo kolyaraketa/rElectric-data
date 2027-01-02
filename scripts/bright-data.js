@@ -78,7 +78,10 @@ export function browserApi(env, diagnostic, sleep = wait) {
     if (!client) return;
     if (final) measurement ??= read('Browser.getBandwidth');
     const bytes = (await (measurement ?? read('Browser.getBandwidth')))?.bandwidth;
-    if (!Number.isSafeInteger(bytes?.total) || bytes.total < (evidence.provisionalBytes ?? 0)) return false;
+    if (!Number.isSafeInteger(bytes?.total) || bytes.total < (evidence.provisionalBytes ?? 0)) {
+      if (final && evidence.provisionalBytes !== undefined) evidence.incomplete = true;
+      return false;
+    }
     evidence.provisionalBytes = bytes?.total;
     evidence.payloadBytes = bytes?.payload_bytes;
     evidence.warmupBytes = bytes?.before_session;
@@ -111,7 +114,7 @@ export function browserApi(env, diagnostic, sleep = wait) {
     return true;
   }
 
-  async function next(page) {
+  async function next(page, url) {
     const controller = new AbortController();
     const abort = () => controller.abort();
     page.once('close', abort);
@@ -122,7 +125,18 @@ export function browserApi(env, diagnostic, sleep = wait) {
       if (page.isClosed()) return false;
       const pause = ms => sleep(ms, undefined, { signal: controller.signal });
       await pause(150_000);
-      // Check the meter before the provider's five-minute idle cutoff.
+      // A CDP meter read alone does not establish that the route still works.
+      diagnostic.failureStage = 'interval_probe';
+      diagnostic.status = 'probe_failed';
+      const reachable = await page.evaluate(async expected => {
+        if (globalThis.location.href !== expected) return false;
+        const response = await fetch(expected, { method: 'HEAD', cache: 'no-store', redirect: 'error',
+          mode: 'same-origin', signal: AbortSignal.timeout(8000) });
+        return response.status === 200;
+      }, url);
+      if (!reachable) return false;
+      diagnostic.failureStage = 'interval';
+      diagnostic.status = 'session_ended';
       if (!await measure(false)) {
         diagnostic.status = 'meter_unavailable';
         return false;

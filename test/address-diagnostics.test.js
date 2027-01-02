@@ -321,9 +321,20 @@ test('the resource filter never intercepts form, script or data requests by URL'
 
 test('a reused UA page requires a new pair of owned POSTs and a fresh update every five minutes', async t => {
   const run = lookupFixture(t);
+  const probe = t.mock.method(globalThis, 'fetch');
   for (const [fault, status] of [['none', 'ok'], ['old', 'not_fresh'], ['first old', 'not_fresh'], ['early', 'not_fresh'],
-    ['location', 'location_unverified'], ['meter', 'meter_unavailable'], ['duplicate', 'unknown'], ['closed', 'session_ended']]) {
+    ['location', 'location_unverified'], ['meter', 'meter_unavailable'], ['duplicate', 'post_ambiguous'], ['closed', 'session_ended'],
+    ['probe', 'probe_failed'], ['missing', 'post_missing'], ['no response', 'response_unverified'],
+    ['interrupted', 'lookup_interrupted'], ['no status', 'no_http_status'], ['shutdown meter', 'ok']]) {
     const ids = [], delays = [];
+    probe.mock.mockImplementation(async (url, options) => {
+      assert.equal(url, 'https://www.dtek-krem.com.ua/ua/shutdowns');
+      assert.equal(options.method, 'HEAD');
+      assert.equal(options.redirect, 'error');
+      assert.equal(options.cache, 'no-store');
+      assert.equal(options.mode, 'same-origin');
+      return { status: fault === 'probe' ? 503 : 200 };
+    });
     let requests = 0, navigations = 0, locations = 0, closed = 0, reads = 0, first, onClose;
     let clock = now - 240_000;
     Date.now.mock.mockImplementation(() => clock);
@@ -342,12 +353,16 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
       page.on = (name, handler) => on(name, name === 'request' ? request => {
         first ??= request;
         ids.push(request.headers()['x-request-id']);
-        handler(request);
+        if (fault === 'no response' && ids.length === 4) request.existingResponse = () => null;
+        if (fault !== 'missing' || ids.length !== 4) handler(request);
         if (fault === 'duplicate' && ids.length === 4) handler(first);
       } : handler);
       page.evaluate = async (...args) => {
         const result = await evaluate(...args);
+        if (typeof args[1] === 'string') return result;
         if (++requests === 2 && fault !== 'old') result.updateTimestamp = '19:10 25.12.2026';
+        if (requests === 2 && fault === 'interrupted') throw Error(secret);
+        if (requests === 2 && fault === 'no status') return { httpStatus: 0, failureStage: 'request' };
         if (requests === 1 && fault === 'first old') result.updateTimestamp = '19:01 25.12.2026';
         return result;
       };
@@ -357,7 +372,7 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
         if (command === 'Proxy.getGeolocation') return { result: { asn: { asnum: 100 }, ip_version: 4,
           country: ++locations === 2 && fault === 'location' ? 'US' : 'UA' } };
         if (command === 'Browser.getBandwidth') {
-          if (++reads === 2 && fault === 'meter') throw Error(secret);
+          if (++reads === 2 && fault === 'meter' || reads === 4 && fault === 'shutdown meter') throw Error(secret);
           return { bandwidth: { total: 100 + reads } };
         }
       } }) });
@@ -369,6 +384,14 @@ test('a reused UA page requires a new pair of owned POSTs and a fresh update eve
     assert.equal(navigations, 1);
     assert.equal(sample !== null, status === 'ok');
     assert.equal(new Set(ids).size, ids.length);
+    if (fault === 'probe') {
+      assert.equal(entry.failureStage, 'interval_probe');
+      assert.equal(requests, 1);
+    }
+    if (fault === 'shutdown meter') {
+      assert.equal(entry.browserApi.incomplete, true);
+      continue;
+    }
     if (fault === 'first old') {
       assert.equal(entry.browserApi.readings.length, 2);
       assert.equal(entry.providerAge, 'fresh');

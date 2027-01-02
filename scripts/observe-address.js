@@ -181,6 +181,9 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
   const unique = form => form.request !== undefined && !ambiguous && !form.duplicate;
 
   function verified(form) {
+    if (remote?.checks > 1) {
+      diagnostic.status = ambiguous || form.duplicate ? 'post_ambiguous' : !form.request ? 'post_missing' : 'response_unverified';
+    }
     if (!unique(form)) return false;
     try {
       const request = form.request;
@@ -280,7 +283,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
     });
     for (let i = 0; i < (remote?.checks ?? 1); i++) {
       if (i) {
-        if (!await remote.next(page) || stopped || ambiguous || building.duplicate || directory.duplicate || page.url() !== url) return null;
+        if (!await remote.next(page, url) || stopped || ambiguous || building.duplicate || directory.duplicate || page.url() !== url) return null;
         lookup = buildingLookup(inputs);
       }
       diagnostic.failureStage = 'readiness';
@@ -289,7 +292,9 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
       directory = { stage: 'directory' };
       owners.set(lookup.requestId, building);
       owners.set(lookup.directoryId, directory);
+      if (remote?.checks > 1) diagnostic.status = 'lookup_interrupted';
       body = await timed(diagnostic, 'lookupMs', () => page.evaluate(selectBuilding, lookup));
+      diagnostic.status = 'unknown';
       if (stopped) return null;
       if (body?.failure || body?.httpStatus !== undefined) {
         diagnostic.failureStage = body.failureStage ?? diagnostic.failureStage;
@@ -297,6 +302,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
         if (denials.includes(body.httpStatus)) diagnostic.deniedRequest = unique(form) ? 'lookup' : 'unknown';
         const failed = body.httpStatus === 0 && unique(form) && networkErrors.has(form.request.failure()?.errorText);
         diagnostic.status = body.failure ?? (failed ? 'network_failure' : httpFailure(body.httpStatus, options.proxy));
+        if (remote?.checks > 1 && body.httpStatus === 0 && !failed) diagnostic.status = 'no_http_status';
         return null;
       }
       if (page.url() !== url) {

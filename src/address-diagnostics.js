@@ -5,10 +5,11 @@ const capture = new Set(['ok', 'launch_failed', 'navigation_timeout', 'lookup_ti
   'proxy_failure', 'observation_timeout', 'invalid_browser_api', 'browser_setup_failed', 'resource_filter_failed', 'location_unverified',
   'server_error', 'other_http_error', 'network_failure', 'access_challenge', 'address_unresolved', 'unavailable',
   'meter_unavailable', 'not_fresh', 'session_ended',
+  'probe_failed', 'lookup_interrupted', 'no_http_status', 'post_ambiguous', 'post_missing', 'response_unverified',
   'invalid_response', 'unsupported', 'stale', 'internal_error']);
 const deniedRequests = new Set(['document', 'resource', 'lookup', 'unknown']);
 const failureStages = new Set(['browser_connect', 'connect_timeout', 'browser_page', 'browser_version', 'cdp_session', 'ad_filter', 'resource_filter', 'interval',
-  'navigation', 'readiness', 'directory', 'request', 'response', 'record']);
+  'interval_probe', 'navigation', 'readiness', 'directory', 'request', 'response', 'record']);
 const publisher = new Set(['ok', 'missing_transfer', 'invalid_transfer', 'stale', 'rejected', 'deferred']);
 
 // Numeric secret masks can reveal matching substrings and invalidate JSON numbers.
@@ -37,6 +38,7 @@ export function reportAddress(stage, diagnostic, write = writeSync) {
       if (diagnostic.browserApi) {
         const data = diagnostic.browserApi;
         const fields = entry.browserApi = {};
+        if (data.incomplete === true) fields.incomplete = true;
         const encode = value => String(value).replace(/\d/g, digit => '~' + 'ABCDEFGHIJ'[digit]);
         if (typeof data.version === 'string' && /^\d{1,4}(\.\d{1,6}){3}$/.test(data.version)) fields.version = encode(data.version);
         if (typeof data.country === 'string' && /^[A-Z]{2}$/.test(data.country)) fields.country = data.country;
