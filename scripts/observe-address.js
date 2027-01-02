@@ -46,7 +46,7 @@ export function buildingLookup([city, street, house]) {
 }
 
 // Run in the public form's own page. Do not return the street directory or other buildings.
-export async function selectBuilding({ city, street, house, data, directoryData, requestId, directoryId }) {
+export async function selectBuilding({ city, street, house, data, directoryData, requestId, directoryId, revalidate }) {
   const isMap = value => Object.prototype.toString.call(value) === '[object Object]';
   const text = value => typeof value === 'string' && value.trim() !== '';
   const deadline = performance.now() + 12_000;
@@ -76,7 +76,8 @@ export async function selectBuilding({ city, street, house, data, directoryData,
     let oversized = false;
     const { body, status, reason, blocked } = await new Promise(resolve => window.jQuery.ajax({
       url: '/ua/ajax', type: 'POST', data, dataType: 'json', timeout, global: false,
-      headers: { 'X-Request-ID': failureStage === 'directory' ? directoryId : requestId },
+      headers: { 'X-Request-ID': failureStage === 'directory' ? directoryId : requestId,
+        ...(revalidate ? { 'Cache-Control': 'no-cache, no-store' } : {}) },
       xhrFields: { onprogress(event) {
         if (event.loaded > 1024 * 1024) {
           oversized = true;
@@ -283,6 +284,7 @@ export async function observe(inputs, { chromium, errors }, diagnostic, env = {}
         lookup = buildingLookup(inputs);
       }
       diagnostic.failureStage = 'readiness';
+      if (remote) lookup.revalidate = true;
       building = { stage: 'request' };
       directory = { stage: 'directory' };
       owners.set(lookup.requestId, building);

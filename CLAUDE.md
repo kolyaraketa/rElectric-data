@@ -90,7 +90,9 @@ With the pinned Git object available, run `RELECTRIC_BASELINE_REPLAY=1 node --te
 
 Current investigation only, per user authorization, superseding the earlier per-attempt and hard-cap checks below. Manual nonpublishing experiments, existing CAPTCHA-off zone, experimental commits and pushes only. Stop at 10 sequential sessions, 20,000,000 cumulative reported bytes or untrackable usage. This threshold cannot cap billing. No funding, production changes, scheduling or publication.
 
-Run 53344017950 (`5e4c251`) stopped at connection after 15.38 s, before navigation. The 19:07:51 dashboard row (0 B, no navigation) is plausible but outside the 19:07:45 UTC job end. Billing unconfirmed. Reserve 2 MB for this attempt. Existing CAPTCHA-OFF confirmation and a 4,990-credit reading are on record. One of ten attempts used. Next, try a pair with the longer connection window and cumulative meter.
+Run 53344017950 (`5e4c251`) stopped at connection after 15.38 s, before navigation. The 19:07:51 dashboard row (0 B, no navigation) is plausible but outside the 19:07:45 UTC job end. Billing unconfirmed. Reserve 2 MB for this attempt. Existing CAPTCHA-OFF confirmation and a 4,990-credit reading are on record.
+
+Run 53344787311 (`59053ff`) reached UA record validation at 631,333 B but returned a 10–15 minute old update. Rejected before any repeat. Two attempts used, 2,631,333 B counted with reserve. Next, test explicit no-cache POSTs and skip general UI bundles.
 
 Configure `DTEK_CITY`, `DTEK_STREET` and `DTEK_BUILDING` as private Actions secrets with exact selection values. Each publication dispatch waits for the optional three-minute, read-only `observe` job. After checking the exact default branch, the runner checks only whether secrets are present. Missing configuration skips checkout, Node setup, dependency installation and browser startup. Partial configuration also produces a warning.
 

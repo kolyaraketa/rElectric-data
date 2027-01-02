@@ -11,6 +11,8 @@ export function checkCount(env) {
 function optionalScript(url) {
   const asset = URL.parse(url);
   if (!asset) return false;
+  if (asset.origin === 'https://www.dtek-krem.com.ua'
+    && /\/(?:main|vendor[s]?|app|bundle|common|site|plugins|frontend)(?:[.-](?:min|bundle|[a-f0-9]{6,}))*\.js$/i.test(asset.pathname)) return true;
   if (/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|maps\.googleapis\.com|maps\.gstatic\.com|connect\.facebook\.net|hotjar\.com|clarity\.ms|youtube\.com)$/.test(asset.hostname)) return true;
   return /\/(?:jquery[.-])?(?:swiper|slick|bootstrap|select2|fancybox|owl\.carousel|inputmask|moment|highcharts|chart|leaflet|lightbox|flatpickr|datepicker|aos|wow|popper)(?:[.-][\w.-]+)?\.js$/i.test(asset.pathname);
 }

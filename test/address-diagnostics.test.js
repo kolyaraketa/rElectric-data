@@ -163,6 +163,7 @@ function lookupFixture(t) {
     }
     let target;
     window.jQuery.ajax = ({ data, headers }) => {
+      assert.equal(headers['Cache-Control'], connect ? 'no-cache, no-store' : undefined);
       const directory = data === 'method=getStreets';
       const problem = (directory ? 'directory' : 'request') === stage ? fault : undefined;
       const request = xhr(page, data, headers?.['X-Request-ID']);
@@ -314,7 +315,7 @@ test('Browser API skips presentation and analytics, keeping form, security and d
     }
     for (const path of ['jquery.min.js', 'yii.js', 'schedule.js', '_Incapsula_Resource', 'captcha.js', 'main.js', 'bootstrap.min.js']) {
       await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.dtek-krem.com.ua/js/' + path } });
-      assert.equal(sent.at(-1)[0], path === 'bootstrap.min.js' ? 'Fetch.failRequest' : 'Fetch.continueRequest');
+      assert.equal(sent.at(-1)[0], ['bootstrap.min.js', 'main.js'].includes(path) ? 'Fetch.failRequest' : 'Fetch.continueRequest');
     }
     await paused({ requestId: secret, resourceType: 'Script', request: { url: 'https://www.googletagmanager.com/gtm.js' } });
     assert.equal(sent.at(-1)[0], 'Fetch.failRequest');
